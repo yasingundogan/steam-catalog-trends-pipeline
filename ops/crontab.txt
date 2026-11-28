@@ -1,0 +1,27 @@
+# M5 schedule - cron (macOS / Linux). Install with `crontab -e` and paste the two job
+# lines below (path already set to the clone on the scheduling Mac; change the path
+# if you install it elsewhere). Check what is installed with `crontab -l`.
+#
+# cron uses the MACHINE's time zone. These hours are for Europe/Istanbul (UTC+3, no
+# daylight saving time): 03:07, 09:07, 15:07, 21:07 local = 00:07, 06:07, 12:07, 18:07 UTC.
+# The pipeline's own clock (--run-time, the run log) is always UTC.
+# On a machine in another time zone, shift the hours so that they are still 00/06/12/18 UTC.
+#
+# Every 6 hours: one review snapshot per app per UTC day is taken by the first run of
+# the day that succeeds; the other three runs of the day only fetch what is still
+# missing (normally nothing) - that is what heals a missed or failed run. The app list
+# is fetched once a day (APPLIST_EVERY_HOURS). See docs/pipeline.md, section 2.
+#
+# monitor.py runs 20 minutes after each pipeline run, as its own job, so it still runs
+# (and raises an ALARM) when the pipeline job breaks - the dead man's switch.
+#
+# Minute 7 and 27 instead of 0: avoids the top of the hour. No % in the lines (cron
+# would turn it into a newline). Output is appended to logs/ (git-ignored).
+#
+# macOS: cron cannot read ~/Desktop until /usr/sbin/cron has Full Disk Access
+# (System Settings -> Privacy & Security -> Full Disk Access -> + /usr/sbin/cron).
+# A sleeping Mac does not run cron jobs: missed runs are healed by the next run.
+#
+# m  h          dom mon dow  command
+7    3,9,15,21  *   *   *    cd /Users/yasingundogan/Desktop/steam-catalog-trends-pipeline && mkdir -p logs && .venv/bin/python src/run_pipeline.py --scheduled >> logs/pipeline.log 2>&1
+27   3,9,15,21  *   *   *    cd /Users/yasingundogan/Desktop/steam-catalog-trends-pipeline && mkdir -p logs && .venv/bin/python src/monitor.py >> logs/monitor.log 2>&1
