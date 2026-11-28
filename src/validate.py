@@ -3,13 +3,19 @@
 Run from the repository root, after python src/clean.py:
 
     python src/validate.py                    # checks data/steam_catalog.db (opened read-only)
-    python src/validate.py --as-of 2026-10-27 # freshness measured against this day instead of today (UTC)
+    python src/validate.py --run-time 2026-11-20T08:10Z  # the pipeline's clock (default: now, UTC)
     python src/validate.py --prove-stops      # makes every STOP check fail once, on temporary copies
 
 Levels
 - STOP  the cleaned layer must not be used: validate.py exits with 1.
 - WARN  worth knowing every time, but the pipeline goes on (exit 0).
+- INFO  a known, documented property of the data, reported but not a WARN
+        (deliberately downgraded; the reason is in docs/pipeline.md, section 4).
 - PASS  the expectation holds.
+
+M5 changes: freshness is measured from --run-time (the pipeline's clock), for the
+whole feed and per app; a volume check compares the rows of the run's day with a
+typical day; warnings that fired on every run were fixed or downgraded.
 
 The database is opened read-only. --prove-stops never touches it either: it
 copies it to a temporary folder, breaks one thing per STOP check in the copy,
@@ -20,17 +26,19 @@ is not 0. Every value reaches SQL through a ? placeholder.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import clean_config as cfg
-from db import CLEANS, DB_PATH
+from db import (CLEANS, DB_PATH, add_run_time_argument, connect, drill_point, format_run_time,
+                now_run_time)
 
 
 @dataclass
@@ -167,6 +175,22 @@ ORDER BY d.release_year
 """
 
 LATEST_SNAPSHOT = "SELECT MAX(snapshot_date) FROM review_snapshot_clean"
+FEED_LATEST = "SELECT MAX(retrieved_at) FROM review_snapshot_clean"
+# per app: latest snapshot older than the threshold before the run time
+STALE_APPS = """
+SELECT a.steam_appid, MAX(r.retrieved_at) AS latest
+FROM review_snapshot_clean AS r JOIN app AS a ON a.app_key = r.app_key
+GROUP BY a.steam_appid
+HAVING MAX(r.retrieved_at) < ?
+ORDER BY latest, a.steam_appid
+"""
+PANEL_SIZE = "SELECT COUNT(DISTINCT app_key) FROM review_snapshot_clean"
+DAY_ROWS = "SELECT COUNT(*) FROM review_snapshot_clean WHERE snapshot_date = ?"
+BASELINE_DAYS = """
+SELECT snapshot_date, COUNT(*) FROM review_snapshot_clean
+WHERE snapshot_date < ?
+GROUP BY snapshot_date ORDER BY snapshot_date DESC LIMIT ?
+"""
 COVERAGE = """
 SELECT COUNT(DISTINCT res.resolved_appid),
        COUNT(DISTINCT CASE WHEN r.snapshot_date = ? THEN res.resolved_appid END)
@@ -180,10 +204,16 @@ WHERE NOT EXISTS (SELECT 1 FROM review_snapshot_clean AS r
 ORDER BY 1 LIMIT 5
 """
 
+# unusual_high apps on the latest snapshot day, with whether I-16 reviewed them
 UNUSUAL_REVIEWS = """
-SELECT d.store_name, r.total_reviews FROM review_snapshot_clean AS r
-JOIN app_detail_clean AS d ON d.app_key = r.app_key
-WHERE r.review_counts_flag = 'unusual_high' ORDER BY r.total_reviews DESC
+SELECT a.steam_appid, d.store_name, r.total_reviews,
+       a.steam_appid IN (SELECT value FROM json_each(?)) AS reviewed
+FROM review_snapshot_clean AS r
+JOIN app AS a ON a.app_key = r.app_key
+LEFT JOIN app_detail_clean AS d ON d.app_key = r.app_key
+WHERE r.review_counts_flag = 'unusual_high'
+  AND r.snapshot_date = (SELECT MAX(snapshot_date) FROM review_snapshot_clean)
+ORDER BY r.total_reviews DESC
 """
 RECOMMENDATIONS_ABOVE_REVIEWS = """
 SELECT COUNT(*), SUM(CASE WHEN d.recommendations_total > r.total_reviews THEN 1 ELSE 0 END)
@@ -254,33 +284,62 @@ def check_missing_share(con) -> list:
     detail = (f"{len(judged)} years with >= {cfg.MIN_GAMES_FOR_YEAR_CHECK} released games; over "
               f"{cfg.MAX_MISSING_SCORE_SHARE:.0%} without a usable score: "
               + (", ".join(f"{y} {(n - u) / n:.0%} ({n - u}/{n})" for y, n, u in over) or "none"))
-    return [Result("WARN" if over else "PASS", "usable review score per release year", detail)]
+    # INFO, not WARN: a property of a small random sample (most new small games have
+    # fewer than 10 reviews), documented in cleaning_report I-01/I-15 and reported on
+    # every run. A WARN that fires every run stops being read (docs/pipeline.md 4).
+    return [Result("INFO" if over else "PASS", "usable review score per release year", detail)]
 
 
-def check_coverage_and_freshness(con, as_of: date) -> list:
+def check_coverage_and_freshness(con, run_time: datetime) -> list:
     latest = one(con, LATEST_SNAPSHOT)
+    limit = cfg.MAX_SNAPSHOT_AGE_HOURS
+    names = ("every sampled app in the latest snapshot",
+             f"feed fresh: newest snapshot <= {limit} h before the run time",
+             f"every app fresh: its latest snapshot <= {limit} h before the run time")
     if latest is None:
-        return [Result("WARN", "every sampled app in the latest snapshot", "no snapshots"),
-                Result("WARN", f"latest snapshot <= {cfg.MAX_SNAPSHOT_AGE_DAYS} days old", "no snapshots")]
+        return [Result("WARN", n, "no snapshots") for n in names]
     total, covered = con.execute(COVERAGE, (latest,)).fetchone()
     missing = [str(r[0]) for r in con.execute(MISSING_COVERAGE, (latest,))]
-    age = (as_of - date.fromisoformat(latest)).days
+    threshold = (run_time - timedelta(hours=limit)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    feed = one(con, FEED_LATEST)
+    feed_age = (run_time - datetime.strptime(feed, "%Y-%m-%dT%H:%M:%S%z")).total_seconds() / 3600
+    stale = con.execute(STALE_APPS, (threshold,)).fetchall()
+    panel = one(con, PANEL_SIZE)
     return [
-        Result("PASS" if covered == total else "WARN", "every sampled app in the latest snapshot",
+        Result("PASS" if covered == total else "WARN", names[0],
                f"{covered} of {total} (resolved) on {latest}" + (f"; missing e.g. {', '.join(missing)}"
                                                                 if missing else "")),
-        Result("PASS" if age <= cfg.MAX_SNAPSHOT_AGE_DAYS else "WARN",
-               f"latest snapshot <= {cfg.MAX_SNAPSHOT_AGE_DAYS} days old",
-               f"{latest} is {age} day(s) old on {as_of.isoformat()}"),
+        Result("PASS" if feed >= threshold else "WARN", names[1],
+               f"newest {feed} is {feed_age:.1f} h old at {format_run_time(run_time)}"),
+        Result("PASS" if not stale else "WARN", names[2],
+               f"{len(stale)} of {panel} apps older than {threshold}"
+               + (f"; e.g. {', '.join(f'{a} ({t})' for a, t in stale[:3])}" if stale else "")),
     ]
+
+
+def check_volume(con, run_time: datetime) -> list:
+    day = run_time.strftime("%Y-%m-%d")
+    rows = one(con, DAY_ROWS, (day,))
+    baseline = con.execute(BASELINE_DAYS, (day, cfg.VOLUME_BASELINE_DAYS)).fetchall()
+    name = "volume: snapshot rows of the run day vs a typical day"
+    if not baseline:
+        return [Result("PASS" if rows else "WARN", name,
+                       f"{rows} row(s) on {day}; no earlier day to compare with")]
+    typical = sorted(n for _, n in baseline)[len(baseline) // 2]     # median (upper) of earlier days
+    bad = rows == 0 or rows > cfg.VOLUME_MAX_FACTOR * typical
+    return [Result("WARN" if bad else "PASS", name,
+                   f"{rows} row(s) on {day}; typical {typical} (median of {len(baseline)} earlier day(s)); "
+                   f"WARN at 0 or > {cfg.VOLUME_MAX_FACTOR}x")]
 
 
 def check_data_specific(con) -> list:
     results = []
-    unusual = con.execute(UNUSUAL_REVIEWS).fetchall()
-    results.append(Result("PASS" if not unusual else "WARN", "no unusual_high review counts",
-                          f"{len(unusual)}: " + ", ".join(f"{n} {t:,}" for n, t in unusual) if unusual
-                          else "0 flagged"))
+    unusual = con.execute(UNUSUAL_REVIEWS, (json.dumps(cfg.REVIEWED_UNUSUAL_HIGH_APPIDS),)).fetchall()
+    new = [(a, n, t) for a, n, t, reviewed in unusual if not reviewed]
+    results.append(Result(
+        "WARN" if new else "PASS", "no unreviewed unusual_high review counts",
+        f"{len(unusual)} flagged on the latest day, {len(unusual) - len(new)} reviewed in I-16"
+        + (": NEW " + ", ".join(f"{a} {n} {t:,}" for a, n, t in new) if new else "")))
     total, above = con.execute(RECOMMENDATIONS_ABOVE_REVIEWS).fetchone()
     results.append(Result("PASS" if not above else "WARN", "recommendations_total <= total_reviews",
                           f"{above or 0} of {total} apps with both have more recommendations than reviews"))
@@ -300,12 +359,13 @@ def check_undecided_names(con) -> Result:
                   f"{len(proposals)} proposal(s), {len(undecided)} without a row in data/mappings/company_match.csv")
 
 
-def run_checks(db_path: Path, as_of: date) -> list:
-    con = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+def run_checks(db_path: Path, run_time: datetime) -> list:
+    con = connect(db_path, readonly=True)
     try:
         return (check_row_counts(con) + check_impossible_values(con) + check_foreign_keys(con)
                 + check_flags_agree(con) + check_missing_share(con)
-                + check_coverage_and_freshness(con, as_of) + check_data_specific(con))
+                + check_coverage_and_freshness(con, run_time) + check_volume(con, run_time)
+                + check_data_specific(con))
     finally:
         con.close()
 
@@ -349,7 +409,7 @@ PROVE = (
 )
 
 
-def prove_stops(db_path: Path, as_of: date) -> int:
+def prove_stops(db_path: Path, run_time: datetime) -> int:
     script = Path(__file__).resolve()
     failures = 0
     with tempfile.TemporaryDirectory(prefix="m3_validate_") as tmp:
@@ -360,7 +420,7 @@ def prove_stops(db_path: Path, as_of: date) -> int:
             con.execute(sql)
             con.commit()
             con.close()
-            proc = subprocess.run([sys.executable, str(script), "--db", str(copy), "--as-of", as_of.isoformat()],
+            proc = subprocess.run([sys.executable, str(script), "--db", str(copy), "--run-time", format_run_time(run_time)],
                                   capture_output=True, text=True)
             said_stop = any(line.startswith("STOP") and check in line for line in proc.stdout.splitlines())
             ok = said_stop and proc.returncode != 0
@@ -378,30 +438,35 @@ def main() -> int:
         sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Data-quality checks on the cleaned layer.")
     parser.add_argument("--db", type=Path, default=DB_PATH, help=f"database (default: {DB_PATH})")
-    parser.add_argument("--as-of", type=date.fromisoformat, default=None,
-                        help="day freshness is measured against (default: today, UTC)")
+    add_run_time_argument(parser)
     parser.add_argument("--prove-stops", action="store_true",
                         help="make each STOP check fail once on a temporary copy")
     args = parser.parse_args()
-    as_of = args.as_of or datetime.now(timezone.utc).date()
+    run_time = args.run_time or now_run_time()
+    drill_point("src/validate.py")
     if not args.db.is_file():
         print(f"{args.db} does not exist - run python src/load.py and python src/clean.py first")
         return 2
     if args.prove_stops:
-        return prove_stops(args.db, as_of)
+        return prove_stops(args.db, run_time)
 
     try:
-        results = run_checks(args.db, as_of)
+        results = run_checks(args.db, run_time)
     except sqlite3.Error as exc:
         print(f"STOP  cleaned layer readable                     {exc} - run python src/clean.py")
+        print("SUMMARY: checks=0 status=STOP (cleaned layer not readable)")
         return 1
+    print(f"run time: {format_run_time(run_time)}")
     width = max(len(r.name) for r in results)
     for r in results:
         print(f"{r.level:<5} {r.name:<{width}}  {r.detail}")
     levels = [r.level for r in results]
-    print(f"\n{len(results)} checks: {levels.count('PASS')} PASS · {levels.count('WARN')} WARN · "
-          f"{levels.count('STOP')} STOP")
+    counts = (f"{len(results)} checks: {levels.count('PASS')} PASS · {levels.count('INFO')} INFO · "
+              f"{levels.count('WARN')} WARN · {levels.count('STOP')} STOP")
+    print(f"\n{counts}")
     print("STATUS: STOP - do not use the cleaned layer" if "STOP" in levels else "STATUS: OK")
+    warned = [r.name for r in results if r.level in ("WARN", "STOP")]
+    print(f"SUMMARY: {counts}" + (f" | {'; '.join(warned)}" if warned else ""))
     return 1 if "STOP" in levels else 0
 
 
