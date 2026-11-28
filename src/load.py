@@ -26,6 +26,16 @@ How it behaves
                stops the run (rolled back): the landed data is damaged and we
                refuse to build a database from part of it.
 - Every value reaches SQL through a ? or :name placeholder.
+- M5: guarded upserts. Every ON CONFLICT ... DO UPDATE has
+               WHERE excluded.retrieved_at > <table>.retrieved_at, so re-reading an
+               older file (a backfill, a re-landed copy) can never undo a newer version.
+- M5: --run-time is the pipeline's clock (default: now). Only raw files
+               retrieved no later than the run time + the ingest window
+               (db.INGEST_TIMEOUT_SECONDS, the files of that run's own ingest) are
+               loaded, so `--run-time 2026-11-20T08:10Z` on a fresh database rebuilds
+               the database as that run left it.
+- M5: full reload. Every run reads every landed file (the load's time is printed);
+               docs/pipeline.md says why, and when that stops being acceptable.
 """
 
 from __future__ import annotations
@@ -41,7 +51,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from db import DB_PATH, RAW_DIR, apply_schema, connect, row_counts
+import time
+
+from datetime import timedelta
+
+from db import (DB_PATH, INGEST_TIMEOUT_SECONDS, RAW_DIR, add_run_time_argument, apply_schema, connect,
+                drill_point, now_run_time, row_counts)
 
 SOURCES = ("applist", "appdetails", "appreviews")
 FILE_NAME_RE = re.compile(r"^(\d{8}T\d{6}Z)_(.+)\.json$")  # <UTC stamp>_<ref>.json (src/ingest.py)
@@ -68,7 +83,7 @@ ON CONFLICT (steam_appid) DO UPDATE SET
     last_modified_at    = excluded.last_modified_at,
     price_change_number = excluded.price_change_number,
     retrieved_at        = excluded.retrieved_at
-WHERE excluded.retrieved_at >= app.retrieved_at
+WHERE excluded.retrieved_at > app.retrieved_at
 """
 
 UPSERT_APP_DETAIL = """
@@ -100,33 +115,33 @@ ON CONFLICT (app_key) DO UPDATE SET
     metacritic_score      = excluded.metacritic_score,
     recommendations_total = excluded.recommendations_total,
     retrieved_at          = excluded.retrieved_at
-WHERE excluded.retrieved_at >= app_detail.retrieved_at
+WHERE excluded.retrieved_at > app_detail.retrieved_at
 """
 
 UPSERT_GENRE = """
 INSERT INTO genre (steam_genre_id, description, retrieved_at) VALUES (?, ?, ?)
 ON CONFLICT (steam_genre_id) DO UPDATE SET
     description = excluded.description, retrieved_at = excluded.retrieved_at
-WHERE excluded.retrieved_at >= genre.retrieved_at
+WHERE excluded.retrieved_at > genre.retrieved_at
 """
 
 UPSERT_CATEGORY = """
 INSERT INTO category (steam_category_id, description, retrieved_at) VALUES (?, ?, ?)
 ON CONFLICT (steam_category_id) DO UPDATE SET
     description = excluded.description, retrieved_at = excluded.retrieved_at
-WHERE excluded.retrieved_at >= category.retrieved_at
+WHERE excluded.retrieved_at > category.retrieved_at
 """
 
 UPSERT_DEVELOPER = """
 INSERT INTO developer (name, retrieved_at) VALUES (?, ?)
 ON CONFLICT (name) DO UPDATE SET retrieved_at = excluded.retrieved_at
-WHERE excluded.retrieved_at >= developer.retrieved_at
+WHERE excluded.retrieved_at > developer.retrieved_at
 """
 
 UPSERT_PUBLISHER = """
 INSERT INTO publisher (name, retrieved_at) VALUES (?, ?)
 ON CONFLICT (name) DO UPDATE SET retrieved_at = excluded.retrieved_at
-WHERE excluded.retrieved_at >= publisher.retrieved_at
+WHERE excluded.retrieved_at > publisher.retrieved_at
 """
 
 # Bridge rows of one app are re-synced from its winning store page: delete the
@@ -169,7 +184,7 @@ ON CONFLICT (app_key, snapshot_date) DO UPDATE SET
     review_score      = excluded.review_score,
     review_score_desc = excluded.review_score_desc,
     retrieved_at      = excluded.retrieved_at
-WHERE excluded.retrieved_at >= review_snapshot.retrieved_at
+WHERE excluded.retrieved_at > review_snapshot.retrieved_at
 """
 
 UPSERT_QUARANTINE = """
@@ -387,9 +402,32 @@ def app_keys(con) -> dict:
 
 
 # =============================================================== app details
+def collect_entities(data: dict, when: str, entities: dict) -> None:
+    """Genres, categories, developers, publishers named on one store page:
+    natural key -> (retrieved_at, description) of the newest page that names it."""
+    for kind in ("genre", "category"):
+        items = data.get("genres" if kind == "genre" else "categories")
+        for item in items if isinstance(items, list) else []:
+            raw_id = item.get("id") if isinstance(item, dict) else None
+            if isinstance(raw_id, str) and raw_id.strip().isdigit():
+                raw_id = int(raw_id.strip())
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                continue                  # counted once, for the winning page, below
+            description = item.get("description") if isinstance(item.get("description"), str) else None
+            if newer((when, description or ""), entities[kind].get(raw_id)):
+                entities[kind][raw_id] = (when, description or "")
+    for kind in ("developer", "publisher"):
+        names = data.get(kind + "s")
+        for name in names if isinstance(names, list) else []:
+            name = name.strip() if isinstance(name, str) else ""
+            if name and newer((when, ""), entities[kind].get(name)):
+                entities[kind][name] = (when, "")
+
+
 def load_appdetails(con, files: list, st: Staging) -> None:
     keys = app_keys(con)
     winners = {}  # steam_appid -> ((retrieved_at, rel), raw file, data)
+    entities = {"genre": {}, "category": {}, "developer": {}, "publisher": {}}
     for raw in files:
         payload = read_json(raw)
         appid = appid_from_ref(raw)
@@ -416,10 +454,16 @@ def load_appdetails(con, files: list, st: Staging) -> None:
                 st.superseded["app_detail"] += 1
             if newer(version, current[0] if current else None):
                 winners[appid] = (version, raw, data)
+            # M5: entities come from EVERY landed store page, not only the winning ones,
+            # so a genre that no current page lists any more (an app leaving Early Access)
+            # is still built by a rebuild from scratch, exactly as the incremental database
+            # keeps it - and the M3 mapping rows that reference it stay valid.
+            collect_entities(data, raw.retrieved_at, entities)
 
     c = st.cleaner
     details, links = [], []
-    genres, categories, developers, publishers = {}, {}, {}, {}  # natural key -> (retrieved_at, description)
+    genres, categories, developers, publishers = (entities["genre"], entities["category"],
+                                                  entities["developer"], entities["publisher"])
     for appid, (_, raw, data) in sorted(winners.items()):
         when = raw.retrieved_at
         release = data.get("release_date") if isinstance(data.get("release_date"), dict) else {}
@@ -451,8 +495,7 @@ def load_appdetails(con, files: list, st: Staging) -> None:
             "retrieved_at": when,
         })
         app_links = {"genre": set(), "category": set(), "developer": set(), "publisher": set()}
-        for kind, items, target in (("genre", data.get("genres"), genres),
-                                    ("category", data.get("categories"), categories)):
+        for kind, items in (("genre", data.get("genres")), ("category", data.get("categories"))):
             for item in items if isinstance(items, list) else []:
                 raw_id = item.get("id") if isinstance(item, dict) else None
                 # Steam sends genre ids as text ("23") and category ids as numbers.
@@ -461,19 +504,13 @@ def load_appdetails(con, files: list, st: Staging) -> None:
                 if isinstance(raw_id, bool) or not isinstance(raw_id, int):
                     c.note(f"{kind}: id is not a number -> link skipped")
                     continue
-                description = item.get("description") if isinstance(item.get("description"), str) else None
-                if newer((when, description or ""), target.get(raw_id)):
-                    target[raw_id] = (when, description or "")
                 app_links[kind].add(raw_id)
-        for kind, names, target in (("developer", data.get("developers"), developers),
-                                    ("publisher", data.get("publishers"), publishers)):
+        for kind, names in (("developer", data.get("developers")), ("publisher", data.get("publishers"))):
             for name in names if isinstance(names, list) else []:
                 name = name.strip() if isinstance(name, str) else ""
                 if not name:
                     c.note(f"{kind}: empty name -> link skipped")
                     continue
-                if newer((when, ""), target.get(name)):
-                    target[name] = (when, "")
                 app_links[kind].add(name)
         links.append((keys[appid], when, app_links))
 
@@ -551,11 +588,19 @@ class RunResult:
     report: str = ""
 
 
-def run(db_path: Path = DB_PATH, raw_dir: Path = RAW_DIR, echo: bool = True) -> RunResult:
+def run(db_path: Path = DB_PATH, raw_dir: Path = RAW_DIR, echo: bool = True,
+        run_time=None) -> RunResult:
+    """run_time: aware UTC datetime. Files retrieved after run_time + the ingest window
+    (db.INGEST_TIMEOUT_SECONDS) belong to a later run and are not loaded. None = load all."""
     db_path, raw_dir = Path(db_path), Path(raw_dir)
-    con = connect(db_path)
+    started = time.monotonic()
+    con = connect(db_path, create=True)       # load.py is the one step that may create the database
     st = Staging()
     files, fk_problems, error = [], None, ""
+    # files of this run's own ingest arrive after the run time, within the ingest window
+    cutoff = ((run_time + timedelta(seconds=INGEST_TIMEOUT_SECONDS)).strftime(ISO_UTC)
+              if run_time is not None else None)
+    later = 0
     try:
         apply_schema(con)
         before = row_counts(con)
@@ -564,8 +609,14 @@ def run(db_path: Path = DB_PATH, raw_dir: Path = RAW_DIR, echo: bool = True) -> 
             with con:                      # one transaction: commit on success, roll back on any error
                 con.execute("BEGIN")
                 files = list_raw_files(raw_dir)
+                if cutoff is not None:
+                    later = sum(f.retrieved_at > cutoff for f in files)
+                    files = [f for f in files if f.retrieved_at <= cutoff]
+                    if not files:
+                        raise LoadError(f"no raw file was retrieved at or before the run time {cutoff}")
                 by_source = {s: [f for f in files if f.source == s] for s in SOURCES}
                 load_applist(con, by_source["applist"], st)
+                drill_point("src/load.py")    # failure drill (off by default): fails after a write
                 load_appdetails(con, by_source["appdetails"], st)
                 load_appreviews(con, by_source["appreviews"], st)
                 con.executemany(UPSERT_QUARANTINE, st.quarantine)
@@ -582,6 +633,16 @@ def run(db_path: Path = DB_PATH, raw_dir: Path = RAW_DIR, echo: bool = True) -> 
         con.close()
 
     report = summary(files, before, after, st, quarantined_before, fk_problems, error)
+    seconds = time.monotonic() - started
+    added = sum(after.get(t, 0) - before.get(t, 0) for t in ("app", "app_detail", "review_snapshot"))
+    report += (f"\n{'files up to:':<21}{cutoff or 'no limit (every landed file)'}"
+               f" - {later:,} file(s) retrieved after it not loaded"
+               f"\n{'load took:':<21}{seconds:.1f} s (full reload of {len(files):,} files)"
+               f"\nSUMMARY: rows_added={added} files={len(files)} "
+               f"review_snapshot={after.get('review_snapshot', 0) - before.get('review_snapshot', 0):+d} "
+               f"app={after.get('app', 0) - before.get('app', 0):+d} "
+               f"app_detail={after.get('app_detail', 0) - before.get('app_detail', 0):+d} "
+               f"seconds={seconds:.1f} status={'FAILED' if error else 'COMPLETE'}")
     if echo:
         print(report)
     return RunResult(ok=not error, before=before, after=after, error=error, report=report)
@@ -649,8 +710,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Load landed Steam raw files into SQLite.")
     parser.add_argument("--db", type=Path, default=DB_PATH, help=f"database file (default: {DB_PATH})")
     parser.add_argument("--raw", type=Path, default=RAW_DIR, help=f"raw data folder (default: {RAW_DIR})")
+    add_run_time_argument(parser)
     args = parser.parse_args()
-    return 0 if run(args.db, args.raw).ok else 1
+    return 0 if run(args.db, args.raw, run_time=args.run_time or now_run_time()).ok else 1
 
 
 if __name__ == "__main__":
