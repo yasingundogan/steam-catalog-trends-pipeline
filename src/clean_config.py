@@ -67,5 +67,23 @@ FUZZY_CUTOFF = 0.80
 MAX_MISSING_SCORE_SHARE = 0.50
 MIN_GAMES_FOR_YEAR_CHECK = 5
 
-# WARN when the newest review snapshot is older than this many days. Report section 7.
-MAX_SNAPSHOT_AGE_DAYS = 7
+# M5: freshness is measured from the RUN TIME (--run-time), not from MAX(snapshot_date).
+# The schedule runs every 6 hours and takes one review snapshot per app per UTC day
+# (docs/pipeline.md). Just before the first run of a day the newest snapshot is ~24 h
+# old; one missed run adds 6 h; 6 h more for slack -> 36 h. Older means the feed (or
+# one app's feed) has stopped, not that a run was late. docs/pipeline.md, section 2.
+MAX_SNAPSHOT_AGE_HOURS = 36
+
+# M5 volume: snapshot rows of the run's UTC day compared with the median of the
+# previous VOLUME_BASELINE_DAYS days that have any. 0 rows, or more than
+# VOLUME_MAX_FACTOR times the median, is a WARN (the panel is fixed, so a normal day
+# has one row per panel app; 10x can only mean duplicated keys or a changed panel).
+VOLUME_BASELINE_DAYS = 7
+VOLUME_MAX_FACTOR = 10
+
+# M5: the apps reviewed in docs/cleaning_report.md I-16 (ELEX, Timberman, Life is
+# Strange: Reunion): well-known games above the review-count fence, flagged
+# unusual_high and KEPT. They are above the fence on every daily snapshot, so a WARN
+# for them would fire on every run and stop being read. Only an app NOT in this
+# list is a WARN. Add an app here only after reviewing it (and say so in I-16).
+REVIEWED_UNUSUAL_HIGH_APPIDS = (398710, 411300, 2624870)

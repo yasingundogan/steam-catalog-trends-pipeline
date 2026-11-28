@@ -24,6 +24,11 @@ How it behaves
 - Constants: all thresholds live in src/clean_config.py.
 - Honest: prints flag counts, mapping matches and unmatched entries; exits 0
   with STATUS: COMPLETE, or 1 with STATUS: FAILED - rolled back.
+- M5: full rebuild on every run. Every flag is computed on the whole history, so
+  how the scheduled runs happened to be split cannot change a flag. Flags that
+  depend on the whole history (the IQR fences) may change as history grows.
+  --run-time is accepted (the runner passes its clock to every step) but no rule
+  here reads a clock: every time-relative rule uses the row's own retrieved_at.
 
 Rule order: for every flag, the FIRST rule that applies wins. The order is the
 order of the branches in the functions below and is documented, with counts, in
@@ -49,7 +54,8 @@ from pathlib import Path
 
 import clean_config as cfg
 from db import (CLEAN_SCHEMA_PATH, CLEAN_TABLES, CLEANS, DB_PATH, M2_TABLES, MAPPING_TABLES,
-                MAPPINGS_DIR, connect, row_counts, table_fingerprints)
+                MAPPINGS_DIR, add_run_time_argument, connect, drill_point, format_run_time,
+                now_run_time, row_counts, table_fingerprints)
 
 
 class CleanError(Exception):
@@ -693,6 +699,7 @@ def build(con, mappings_dir: Path, report: Report, flag_counts: dict, year_matri
         con.execute(statement)
     for table in DELETE_ORDER:
         con.execute(DELETE_SQL[table])
+    drill_point("src/clean.py")      # failure drill (off by default): fails after the deletes
 
     mappings = {t: read_mapping(mappings_dir, t) for t in MAPPING_TABLES}
     for table in ("genre_kind", "category_label", "app_identity", "company_match"):
@@ -759,6 +766,9 @@ def run(db_path: Path = DB_PATH, mappings_dir: Path = MAPPINGS_DIR, echo: bool =
             con.close()
 
     text = summary(db_path, counts, report, flag_counts, year_matrix, m2_same, fk_problems, error)
+    text += (f"\nSUMMARY: cleaned_rows={sum(report.rows.values()) if not error else 0} "
+             f"tables={len(CLEAN_TABLES)} undecided={len(report.undecided)} "
+             f"status={'FAILED' if error else 'COMPLETE'}")
     if echo:
         print(text)
     return RunResult(ok=not error, report=text, error=error)
@@ -816,7 +826,9 @@ def main() -> int:
     parser.add_argument("--db", type=Path, default=DB_PATH, help=f"database file (default: {DB_PATH})")
     parser.add_argument("--mappings", type=Path, default=MAPPINGS_DIR,
                         help=f"folder with the decision CSVs (default: {MAPPINGS_DIR})")
+    add_run_time_argument(parser)
     args = parser.parse_args()
+    print(f"run time: {format_run_time(args.run_time or now_run_time())} (no cleaning rule depends on it)")
     return 0 if run(args.db, args.mappings).ok else 1
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from db import DB_PATH, REPO_ROOT
+from db import DB_PATH, REPO_ROOT, connect
 
 QUERIES_DIR = REPO_ROOT / "sql" / "queries"
 FIGURES_DIR = REPO_ROOT / "figures"
@@ -18,7 +18,7 @@ def connect_ro(db_path: Path = DB_PATH) -> sqlite3.Connection:
     """Open the database read-only: any write raises sqlite3.OperationalError."""
     if not Path(db_path).exists():
         raise FileNotFoundError(f"{db_path} not found - run python src/load.py and python src/clean.py first")
-    return sqlite3.connect(f"{Path(db_path).as_uri()}?mode=ro", uri=True)
+    return connect(db_path, readonly=True)
 
 
 def query(con: sqlite3.Connection, name: str, **params) -> pd.DataFrame:
