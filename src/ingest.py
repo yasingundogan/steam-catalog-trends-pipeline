@@ -1,18 +1,51 @@
 
 
+"""Land raw Steam responses in data/raw/ (M1), healing itself after missed runs (M5).
+
+Run from the repository root (normally through python src/run_pipeline.py):
+
+    python src/ingest.py                              # run time = now (UTC)
+    python src/ingest.py --run-time 2026-11-20T06:07Z
+
+What one run fetches (docs/pipeline.md, section 2):
+- App list (IStoreService/GetAppList), once a day: when the last COMPLETE app-list
+  retrieval landed in data/raw/applist/ is at least APPLIST_EVERY_HOURS before the
+  run time, the apps modified since that retrieval minus an overlap of
+  APPLIST_OVERLAP_HOURS (if_modified_since). With no complete retrieval yet, the
+  whole list. At most MAX_APPLIST_PAGES pages: more is a loud failure.
+- Store page + review summary of every PANEL app that has no landed response for
+  the run's UTC day yet. The panel is the set of apps already landed in
+  data/raw/appdetails/ and data/raw/appreviews/ (the M1 sample); with none, a
+  reproducible sample of MAX_APPS apps is drawn from the full app list. At most
+  MAX_APPS_PER_RUN apps per run; the rest stay due and the next run fetches them.
+  So a run that was missed, or stopped halfway, is healed by the next run of the same day.
+- The source's memory: both store endpoints return only the CURRENT state. A UTC
+  day on which no run succeeded cannot be fetched later. Such days are named in a
+  WARN line (and src/monitor.py raises an ALARM for them).
+
+Exit codes: 0 healthy (WARN lines may appear) · 1 a request or source failed
+(retries exhausted, empty or unexpected response) · 2 authentication or
+configuration error · 130 interrupted.
+"""
+
 from __future__ import annotations
 
+import argparse
+import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
+
+from db import add_run_time_argument, drill_point, format_run_time, now_run_time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")  # does not override variables already set in the shell
@@ -53,6 +86,10 @@ class Config:
     max_apps: int
     seed: int
     page_size: int
+    max_apps_per_run: int
+    applist_overlap_hours: float
+    max_applist_pages: int
+    applist_every_hours: float
 
 
 def _number(name: str, default, cast):
@@ -96,6 +133,10 @@ def load_config() -> Config:
         max_apps=_number("MAX_APPS", 300, int),
         seed=_number("SAMPLE_SEED", 42, int),
         page_size=_number("APPLIST_PAGE_SIZE", 50000, int),
+        max_apps_per_run=_number("MAX_APPS_PER_RUN", 400, int),
+        applist_overlap_hours=_number("APPLIST_OVERLAP_HOURS", 48, float),
+        max_applist_pages=_number("MAX_APPLIST_PAGES", 20, int),
+        applist_every_hours=_number("APPLIST_EVERY_HOURS", 23, float),
     )
 
 
@@ -184,15 +225,24 @@ class Fetcher:
 
 
 # ------------------------------------------------------------------- source: app list
-def ingest_applist(fetcher: Fetcher, cfg: Config, stats: SourceStats) -> list:
-    """Page through GetAppList, saving every page raw. Returns the list of app dicts."""
+def ingest_applist(fetcher: Fetcher, cfg: Config, stats: SourceStats, since: datetime | None = None) -> list:
+    """Page through GetAppList, saving every page raw. Returns the list of app dicts.
+
+    since: only apps modified since then (if_modified_since); None = the whole list.
+    """
     apps: list = []
     last_appid = 0
     page = 0
     while True:
         page += 1
+        if page > cfg.max_applist_pages:
+            raise FatalSourceError(
+                f"app list needs more than MAX_APPLIST_PAGES={cfg.max_applist_pages} pages "
+                f"({len(apps):,} apps so far) - stopping instead of an unbounded catch-up")
         stats.requested += 1
         params = {"key": cfg.api_key, "max_results": cfg.page_size, "last_appid": last_appid}
+        if since is not None:
+            params["if_modified_since"] = int(since.timestamp())
         try:
             resp = fetcher.get(cfg.applist_url, params, stats, f"applist page {page}")
         except RequestFailed as exc:
@@ -213,7 +263,10 @@ def ingest_applist(fetcher: Fetcher, cfg: Config, stats: SourceStats) -> list:
             raise FatalSourceError(f"app list page {page} has an unexpected structure")
         page_apps = body.get("apps") or []
         if page == 1 and not page_apps:
-            raise FatalSourceError("app list is empty on the first page")
+            # With a 48 h overlap an empty "modified since" list is not plausible on Steam
+            # (thousands of apps change every day), so it is a failure, not "no news".
+            raise FatalSourceError("app list is empty on the first page"
+                                   + (f" (modified since {since:%Y-%m-%dT%H:%MZ})" if since else ""))
         stats.ok += 1
         apps.extend(page_apps)
         log.info("applist page %d: %d apps (total %d)", page, len(page_apps), len(apps))
@@ -233,6 +286,48 @@ def choose_sample(apps: list, cfg: Config) -> list:
     if cfg.max_apps == 0 or cfg.max_apps >= len(usable):
         return usable
     return random.Random(cfg.seed).sample(usable, cfg.max_apps)
+
+
+# --------------------------------------------------- M5: what is already landed
+LANDED_RE = re.compile(r"^(\d{8})T\d{6}Z_(\d+)(?:_\d+)?\.json$")     # <stamp>_<appid>[_n].json
+PAGE_RE = re.compile(r"^(\d{8}T\d{6}Z)_p\d{3}(?:_\d+)?\.json$")       # <stamp>_pNNN[_n].json
+
+
+def landed_days(directory: Path) -> dict:
+    """{appid: {'YYYY-MM-DD', ...}} for every landed per-app file (from the file names only)."""
+    days: dict = {}
+    for path in directory.glob("*.json") if directory.is_dir() else ():
+        found = LANDED_RE.match(path.name)
+        if found:
+            d = found.group(1)
+            days.setdefault(int(found.group(2)), set()).add(f"{d[:4]}-{d[4:6]}-{d[6:]}")
+    return days
+
+
+def last_complete_applist(directory: Path) -> datetime | None:
+    """Retrieval time of the newest app-list page that ended a pagination
+    (no have_more_results), i.e. the last COMPLETE app-list retrieval. None if none."""
+    pages = sorted((p for p in directory.glob("*.json") if PAGE_RE.match(p.name)), reverse=True) \
+        if directory.is_dir() else []
+    for path in pages:
+        try:
+            body = json.loads(path.read_bytes()).get("response", {})
+        except (ValueError, AttributeError):
+            continue                     # a damaged page is not a completed retrieval
+        if isinstance(body, dict) and "apps" in body and not body.get("have_more_results"):
+            stamp = PAGE_RE.match(path.name).group(1)
+            return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    return None
+
+
+def lost_days(review_days: dict, day: str) -> list:
+    """UTC days before `day`, after the last earlier day with any review snapshot,
+    on which no snapshot at all was landed. The endpoints keep no history: lost for good."""
+    earlier = sorted({d for ds in review_days.values() for d in ds if d < day})
+    if not earlier:
+        return []
+    first, last = date.fromisoformat(earlier[-1]) + timedelta(days=1), date.fromisoformat(day)
+    return [(first + timedelta(days=i)).isoformat() for i in range((last - first).days)]
 
 
 # ----------------------------------------------------- sources: appdetails / appreviews
@@ -283,19 +378,22 @@ def fetch_and_land(fetcher, url, params, directory, appid, stats, validate) -> s
     return "ok"
 
 
-def ingest_apps(fetcher: Fetcher, cfg: Config, sample: list, details: SourceStats, reviews: SourceStats):
-    total = len(sample)
-    for i, app in enumerate(sample, 1):
-        appid = app["appid"]
-        d = fetch_and_land(
-            fetcher, cfg.appdetails_url, {"appids": appid, "cc": "us", "l": "english"},
-            cfg.raw_dir / "appdetails", appid, details, validate_details,
-        )
-        r = fetch_and_land(
-            fetcher, f"{cfg.appreviews_url}/{appid}",
-            {"json": 1, "num_per_page": 0, "language": "all", "purchase_type": "all"},
-            cfg.raw_dir / "appreviews", appid, reviews, validate_reviews,
-        )
+def ingest_apps(fetcher: Fetcher, cfg: Config, due: list, details: SourceStats, reviews: SourceStats):
+    """due: [(appid, needs_details, needs_reviews)] - fetch only what is not landed for the day yet."""
+    total = len(due)
+    for i, (appid, need_d, need_r) in enumerate(due, 1):
+        d = r = "already landed today"
+        if need_d:
+            d = fetch_and_land(
+                fetcher, cfg.appdetails_url, {"appids": appid, "cc": "us", "l": "english"},
+                cfg.raw_dir / "appdetails", appid, details, validate_details,
+            )
+        if need_r:
+            r = fetch_and_land(
+                fetcher, f"{cfg.appreviews_url}/{appid}",
+                {"json": 1, "num_per_page": 0, "language": "all", "purchase_type": "all"},
+                cfg.raw_dir / "appreviews", appid, reviews, validate_reviews,
+            )
         log.info("[%d/%d] appid=%s details=%s reviews=%s", i, total, appid, d, r)
         time.sleep(cfg.delay)
 
@@ -306,7 +404,8 @@ def print_summary(stats_list, started, outcome, total_apps, sample_size, cfg):
     line = "=" * 72
     print(f"\n{line}\nRUN SUMMARY   started {started}   finished {finished}")
     print(f"raw directory: {cfg.raw_dir}")
-    print(f"apps in list: {total_apps}   apps sampled: {sample_size} (MAX_APPS={cfg.max_apps}, SAMPLE_SEED={cfg.seed})")
+    print(f"app-list entries fetched: {total_apps}   panel apps fetched this run: {sample_size} "
+          f"(MAX_APPS_PER_RUN={cfg.max_apps_per_run}; first sample: MAX_APPS={cfg.max_apps}, SAMPLE_SEED={cfg.seed})")
     print(f"\n{'source':<12}{'requests':>9}{'saved':>7}{'ok':>7}{'unusable':>10}{'failed':>8}{'retries':>9}")
     for s in stats_list:
         print(f"{s.name:<12}{s.requested:>9}{s.saved:>7}{s.ok:>7}{len(s.unusable):>10}{len(s.failed):>8}{s.retries:>9}")
@@ -323,15 +422,23 @@ def print_summary(stats_list, started, outcome, total_apps, sample_size, cfg):
 
 # -------------------------------------------------------------------------- main
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Land raw Steam responses in data/raw/.")
+    add_run_time_argument(parser)
+    args = parser.parse_args()
+    run_time = args.run_time or now_run_time()
+    day = run_time.strftime("%Y-%m-%d")
+
     logging.Formatter.converter = time.gmtime
     logging.basicConfig(
         level=logging.INFO, stream=sys.stdout,
         format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ",
     )
+    drill_point("src/ingest.py")
     try:
         cfg = load_config()
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
+        print("SUMMARY: rows_added=0 status=CONFIG_ERROR")
         return 2
 
     started = utc_stamp()
@@ -340,19 +447,52 @@ def main() -> int:
     reviews = SourceStats("appreviews")
     total_apps = sample_size = 0
     outcome, code = "HEALTHY - all sources fetched, no failures", 0
+    warnings: list = []
 
+    detail_days = landed_days(cfg.raw_dir / "appdetails")
+    review_days = landed_days(cfg.raw_dir / "appreviews")
+    panel = sorted(set(detail_days) | set(review_days))
+    last_list = last_complete_applist(cfg.raw_dir / "applist")
+    since = (last_list - timedelta(hours=cfg.applist_overlap_hours)) if (last_list and panel) else None
+    log.info("run time %s (snapshot day %s); panel %d apps; app list %s", format_run_time(run_time), day,
+             len(panel), f"modified since {since:%Y-%m-%dT%H:%MZ} (last complete {last_list:%Y-%m-%dT%H:%MZ}"
+             f" - {cfg.applist_overlap_hours:g} h overlap)" if since else "complete (no earlier complete list)")
+
+    list_due = last_list is None or not panel or \
+        (run_time - last_list) >= timedelta(hours=cfg.applist_every_hours)
+    if not list_due:
+        log.info("app list not due: last complete retrieval %s is less than %g h before the run time",
+                 f"{last_list:%Y-%m-%dT%H:%MZ}", cfg.applist_every_hours)
+
+    lost = lost_days(review_days, day)
+    if lost:
+        warnings.append(f"WARN: no snapshot was landed on {len(lost)} UTC day(s) ({lost[0]} .. {lost[-1]}). "
+                        "The store endpoints return only the current state, so those days are lost for good.")
+    due_left = 0
     try:
         with requests.Session() as session:
             fetcher = Fetcher(cfg, session)
-            apps = ingest_applist(fetcher, cfg, applist)
+            apps = ingest_applist(fetcher, cfg, applist, since) if list_due else []
             total_apps = len(apps)
-            sample = choose_sample(apps, cfg)
-            sample_size = len(sample)
-            log.info("sampled %d of %d apps", sample_size, total_apps)
-            ingest_apps(fetcher, cfg, sample, details, reviews)
+            if not panel:
+                panel = sorted(a["appid"] for a in choose_sample(apps, cfg))
+                log.info("no panel landed yet: sampled %d of %d apps (MAX_APPS=%d, SAMPLE_SEED=%d)",
+                         len(panel), total_apps, cfg.max_apps, cfg.seed)
+            due = [(a, day not in detail_days.get(a, ()), day not in review_days.get(a, ()))
+                   for a in panel]
+            due = [d for d in due if d[1] or d[2]]
+            if len(due) > cfg.max_apps_per_run:
+                due_left = len(due) - cfg.max_apps_per_run
+                warnings.append(f"WARN: {len(due)} apps due for {day}; this run fetches "
+                                f"MAX_APPS_PER_RUN={cfg.max_apps_per_run}, the next run fetches the other {due_left}.")
+                due = due[:cfg.max_apps_per_run]
+            sample_size = len(due)
+            log.info("%d of %d panel apps due for %s (%d already landed today)",
+                     len(due), len(panel), day, len(panel) - len(due) - due_left)
+            ingest_apps(fetcher, cfg, due, details, reviews)
         if details.failed or reviews.failed:
             outcome, code = "COMPLETED WITH FAILURES - see failed lists above", 1
-        elif sample_size == 0:
+        elif not panel:
             outcome, code = "PROBLEM - nothing was sampled", 1
     except AuthError as exc:
         outcome, code = f"ABORTED - authentication failure: {exc}", 2
@@ -362,6 +502,12 @@ def main() -> int:
         outcome, code = "INTERRUPTED by user - partial run, files saved so far are kept", 130
 
     print_summary([applist, details, reviews], started, outcome, total_apps, sample_size, cfg)
+    for line in warnings:
+        print(line)
+    saved = applist.saved + details.saved + reviews.saved
+    print(f"SUMMARY: rows_added={details.ok + reviews.ok} files={saved} applist_apps={total_apps} "
+          f"due={sample_size} still_due={due_left} lost_days={len(lost)} "
+          f"failed={len(details.failed) + len(reviews.failed)} status={'OK' if code == 0 else f'EXIT {code}'}")
     return code
 
 
