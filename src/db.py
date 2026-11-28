@@ -9,8 +9,12 @@ formatted into a statement. Values always go through ? placeholders.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import os
 import sqlite3
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -19,25 +23,115 @@ RAW_DIR = REPO_ROOT / "data" / "raw"
 SCHEMA_PATH = REPO_ROOT / "sql" / "schema.sql"
 CLEAN_SCHEMA_PATH = REPO_ROOT / "sql" / "clean_schema.sql"   # M3: cleaned layer + mapping tables
 MAPPINGS_DIR = REPO_ROOT / "data" / "mappings"                # M3: committed decision CSVs
+LOG_DB_PATH = REPO_ROOT / "data" / "pipeline_log.db"          # M5: run log (NOT the main database)
+LOCK_PATH = REPO_ROOT / "data" / "pipeline.lock"              # M5: one run at a time
 
 MIN_SQLITE = (3, 37, 0)  # first version with STRICT tables
 
 
-def connect(db_path: Path | str = DB_PATH) -> sqlite3.Connection:
-    """Open the database and enforce foreign keys on this connection."""
+def connect(db_path: Path | str = DB_PATH, *, create: bool = False,
+            readonly: bool = False) -> sqlite3.Connection:
+    """The one way every script opens a database.
+
+    - Foreign-key enforcement is turned on (and verified) on every connection.
+    - create=False (the default) refuses to open a file that does not exist:
+      a wrong path would otherwise make SQLite create an empty database silently.
+      Only src/load.py (which builds the database) and the run-log writer pass create=True.
+    - readonly=True opens the file with mode=ro: any write raises sqlite3.OperationalError.
+    """
     if sqlite3.sqlite_version_info < MIN_SQLITE:
         raise RuntimeError(
             f"SQLite {sqlite3.sqlite_version} is too old: STRICT tables need "
             f"{'.'.join(map(str, MIN_SQLITE))} or newer. Upgrade Python (3.11+) or Anaconda."
         )
     db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db_path)
+    if not db_path.is_file():
+        if not create or readonly:
+            raise FileNotFoundError(
+                f"{db_path} does not exist - refusing to create an empty database here. "
+                "Build it with: python src/run_pipeline.py --skip-ingest"
+            )
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    if readonly:
+        con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    else:
+        con = sqlite3.connect(db_path)
     con.execute("PRAGMA foreign_keys = ON")
     if con.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         con.close()
         raise RuntimeError("could not enable PRAGMA foreign_keys on this connection")
     return con
+
+
+# ------------------------------------------------------------- M5: the clock
+# The pipeline has ONE clock: --run-time (default: now, UTC, to the minute).
+# Every decision that depends on time ("today", "since", "older than 30 hours")
+# is taken from it. datetime.now() is used only for that default and for wall-clock
+# log timestamps (started_at / finished_at, raw file names = when a file arrived).
+RUN_TIME_FORMAT = "%Y-%m-%dT%H:%MZ"          # 2026-11-20T08:10Z (the form in the run log)
+_RUN_TIME_INPUTS = ("%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M", "%Y-%m-%d")
+
+
+# The longest the ingest step of one run may take (the runner's timeout for it).
+# Files that step lands are stamped with their real arrival time, so they are up to
+# this much later than the run time; load.py treats a file retrieved within this
+# window after --run-time as part of that run. Must stay below the schedule interval
+# (6 h, ops/crontab.txt), so the window never reaches the next run's files.
+INGEST_TIMEOUT_SECONDS = 2 * 3600
+
+
+def parse_run_time(text: str) -> datetime:
+    """'2026-11-20T08:10Z' (or with seconds, or a bare date = midnight) -> aware UTC datetime."""
+    for fmt in _RUN_TIME_INPUTS:
+        try:
+            return datetime.strptime(text.strip(), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    raise argparse.ArgumentTypeError(f"not a UTC run time like 2026-11-20T08:10Z: {text!r}")
+
+
+def format_run_time(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime(RUN_TIME_FORMAT)
+
+
+def now_run_time() -> datetime:
+    """The default run time: now, truncated to the minute."""
+    return datetime.now(timezone.utc).replace(second=0, microsecond=0)
+
+
+def add_run_time_argument(parser: argparse.ArgumentParser, name: str = "--run-time") -> None:
+    parser.add_argument(name, type=parse_run_time, default=None, metavar="YYYY-MM-DDTHH:MMZ",
+                        help="the pipeline's clock, UTC (default: now)")
+
+
+def utc_iso_now() -> str:
+    """Wall-clock timestamp for logs only (started_at, finished_at)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ------------------------------------------------------- M5: failure drills
+# Off by default. Used only for the failure drills in docs/pipeline.md:
+#   PIPELINE_DRILL=fail:src/load.py   -> that step raises a database error before writing
+#   PIPELINE_DRILL=hang:src/clean.py  -> that step sleeps for DRILL_HANG_SECONDS (default 600)
+# Never set it in the schedule, and never in the commit you tag.
+DRILL_ENV = "PIPELINE_DRILL"
+
+
+def drill_point(step: str) -> None:
+    """Call at the start of a step's main(). Does nothing unless PIPELINE_DRILL names this step."""
+    drill = os.environ.get(DRILL_ENV, "").strip()
+    if not drill:
+        return
+    action, _, target = drill.partition(":")
+    if target.strip() != step:
+        return
+    if action == "fail":
+        print(f"DRILL: {DRILL_ENV}={drill} - raising an injected database error in {step}")
+        raise sqlite3.OperationalError(f"injected failure ({DRILL_ENV}={drill})")
+    if action == "hang":
+        seconds = float(os.environ.get("DRILL_HANG_SECONDS", "600"))
+        print(f"DRILL: {DRILL_ENV}={drill} - {step} sleeps {seconds:.0f}s", flush=True)
+        time.sleep(seconds)
 
 
 def apply_schema(con: sqlite3.Connection, schema_path: Path = SCHEMA_PATH) -> None:

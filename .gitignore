@@ -5,9 +5,14 @@
 data/raw/*
 !data/raw/.gitkeep
 
-# Database (derived from data/raw - rebuild with: python src/load.py)
+# Database (derived from data/raw - rebuild with: python src/run_pipeline.py --skip-ingest)
 data/*.db
 data/*.db-journal
+
+# M5: run log (submitted separately), lock file and scheduler output
+data/pipeline_log.db
+data/pipeline.lock
+logs/
 
 # Python
 __pycache__/
