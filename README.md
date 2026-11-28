@@ -13,7 +13,7 @@ All three come from Steam (Valve Corporation). Full source cards: [docs/sources.
 - **App details** - store page data per app (`store.steampowered.com/api/appdetails`)
 - **Review summary** - review counts per app (`store.steampowered.com/appreviews`)
 
-Attribution: data provided by Steam / Valve Corporation. <!-- TODO: add any attribution the Steam terms require -->
+Attribution: data provided by Steam / Valve Corporation. Valve and Steam are trademarks of Valve Corporation; this project is not endorsed by or affiliated with Valve (Steam Web API Terms of Use).
 
 Raw data is **not committed** (`data/raw/` is git-ignored) until the terms are confirmed to allow redistribution. Run the script to regenerate it.
 
@@ -330,7 +330,7 @@ python src/validate.py    # 20 expectations: PASS / WARN / STOP; exits 1 on any 
 ```
 
 - `clean.py` only reads the M2 tables (it fingerprints them before and after every run), rebuilds the cleaned layer in one transaction (a failure rolls everything back), and gives the same tables when run twice. Thresholds are in `src/clean_config.py`, decisions in `data/mappings/`.
-- `python src/validate.py --prove-stops` breaks each STOP check once on a temporary copy and confirms it stops; `--as-of YYYY-MM-DD` fixes the day freshness is measured against.
+- `python src/validate.py --prove-stops` breaks each STOP check once on a temporary copy and confirms it stops; `--run-time 2026-11-20T08:10Z` fixes the time freshness is measured against (M5; it replaced `--as-of`).
 - The notebook needs `pip install -r requirements.txt` (pandas, matplotlib, Jupyter) and runs top to bottom on a fresh build: `jupyter nbconvert --to notebook --execute --inplace notebooks/m3_profile.ipynb`.
 - For analysis (M4), use the views: `game_clean_v` (one row per sampled game with its latest review snapshot), `app_genre_clean_v` (genres with their `kind`), `app_company_clean_v` (canonical developer / publisher names) and `app_resolved`.
 
@@ -352,6 +352,20 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 - The notebook opens the database read-only, hashes all 23 tables before and after and stops if they differ, and writes the five figures in `figures/`.
 - Parameters (flag filters, cohorts, coverage rules, bin widths, bootstrap seed) are in its first code cell; the queries it reuses are `sql/queries/03`-`07`, loaded by name with bound parameters.
 
+## Pipeline (M5)
+
+One command runs every step - ingest -> load -> clean -> validate - each as its own process:
+
+```bash
+python src/run_pipeline.py                  # fetch, load, clean, validate
+python src/run_pipeline.py --skip-ingest    # rebuild from landed raw data (no network)
+python src/monitor.py                       # is it healthy?
+```
+
+- **Schedule:** every 6 hours (00:07, 06:07, 12:07, 18:07 UTC), `monitor.py` 20 minutes after each run, on Yasin Gündoğan's Mac (macOS, cron, Europe/Istanbul = UTC+3). The schedule is code: [`ops/crontab.txt`](ops/crontab.txt) (cron) or `ops/task_scheduler.xml` (Windows, created by [`ops/register_tasks.ps1`](ops/register_tasks.ps1)).
+- **Nothing lost:** each run fetches every panel app that has no snapshot for the UTC day yet, and the app list since the last complete one minus 48 h, so a missed or failed run is healed by the next. Loading is a full reload with guarded upserts (the newest `retrieved_at` wins whatever the load order); cleaning is a full rebuild. Backfill = `python src/run_pipeline.py --skip-ingest` (add `--fresh --run-time T` to rebuild the database as the run at `T` left it).
+- **When it fails:** the runner stops at the first failing step and exits with that step's code (124 = timed out, 75 = another run in progress); every step that ran is a row in `pipeline_run` in `data/pipeline_log.db`, and the last line says which step failed. `monitor.py` runs separately, reads the run log and the database read-only, and raises an ALARM (exit 1) for a missing success, a gap between runs, an incomplete day or stale data. Design, operations, evidence and what can still go wrong: [docs/pipeline.md](docs/pipeline.md).
+
 ## Repository structure
 
 ```
@@ -364,9 +378,17 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 │   ├── schema.sql          # M2: every table, STRICT, safe to run more than once
 │   ├── clean_schema.sql    # M3: cleaned tables, mapping tables and views (STRICT)
 │   └── queries/            # M2 + M4: analytical queries (grain and flag filter stated at the top)
+├── ops/
+│   ├── crontab.txt         # M5: the schedule (cron), or task_scheduler.xml on Windows
+│   ├── register_tasks.ps1  # M5: registers + exports the Windows tasks
+│   ├── run_scheduled.bat   # M5: what Task Scheduler runs (pipeline) ...
+│   ├── run_monitor.bat     #     ... and the monitor
+│   └── drill_old_file.py   # M5: failure drill "an old file re-loaded"
 ├── src/
-│   ├── ingest.py           # M1: lands raw API responses in data/raw/
-│   ├── db.py               # M2: connect() (foreign keys ON) and shared helpers; M3 tables registered
+│   ├── run_pipeline.py     # M5: one command: ingest -> load -> clean -> validate, run log, lock, timeouts
+│   ├── monitor.py          # M5: checks from outside: last success, gaps, completeness, freshness
+│   ├── ingest.py           # M1: lands raw API responses in data/raw/ (M5: heals itself after missed runs)
+│   ├── db.py               # M2: connect() (foreign keys ON, refuses to create a missing DB); M5: run-time clock, drills
 │   ├── load.py             # M2: raw files -> database (idempotent, atomic, parameterised)
 │   ├── checks.py           # M2: six checks against a temporary copy of the database
 │   ├── clean_config.py     # M3: every cleaning / validation threshold, named and commented
@@ -380,16 +402,18 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 ├── data/
 │   ├── raw/                # landed responses, exactly as received
 │   ├── mappings/           # M3: one CSV per decision table (decided_by, decided_at, note)
-│   └── steam_catalog.db    # built by src/load.py + src/clean.py (not committed)
+│   ├── steam_catalog.db    # built by src/load.py + src/clean.py (not committed)
+│   └── pipeline_log.db     # M5: run log, table pipeline_run (not committed; submitted separately)
 └── docs/
     ├── sources.md          # data source cards
     ├── cleaning_report.md  # M3: issues register, flags, decisions, validation (+ I-18 from M4)
+    ├── pipeline.md         # M5: pipeline design, operations, evidence
     └── eda_report.md       # M4: exploratory analysis report
 ```
 
 ## Status
 
-M4 — exploratory analysis complete
+M5 — pipeline running on a schedule since <!-- TODO(team): YYYY-MM-DD, first scheduled run in pipeline_run -->
 
 ## Team
 
