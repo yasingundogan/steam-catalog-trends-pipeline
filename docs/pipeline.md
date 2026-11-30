@@ -8,9 +8,11 @@ python src/run_pipeline.py --skip-ingest   # rebuild from landed raw data (no ne
 python src/monitor.py                      # is it healthy?
 ```
 
-> **TODO(team) before tagging `m5`:** every block marked `TODO(team)` below needs output from
-> the scheduled machine: the run-log summary, the missed-run demonstration, the six drills and
-> the `monitor.py` output of the day you tag. The commands that produce each one are given next to it.
+> **Status at the `m5` tag (2026-11-30), honestly:** the code, the drills and the schedule file are
+> done, but the schedule was only installed on 2026-11-30 at 13:40 Istanbul time, a few hours before
+> the deadline. The submitted run log therefore has **no scheduled runs** yet, the missed-run
+> demonstration has not been done, and `monitor.py` reports four ALARMs (pasted in section 4). The
+> schedule keeps running after the tag; the evidence below will be completed for M6.
 
 ## 1. The graph
 
@@ -74,7 +76,7 @@ FROM app GROUP BY retrieved_at ORDER BY retrieved_at;
 
 - **App list:** apps modified 0.1–1.4 minutes before the request are already in the list, so a change arrives within about a minute; none is dated after the retrieval. 2,369 apps changed in the last 24 h and 4,789 in the last 48 h, so a 48 h "modified since" request is about one page. Earlier values are revised in place (name, price change number, `last_modified`): the app list only has the current version, which is why the version rule is `retrieved_at`.
 - **Store pages and review summaries:** neither response has a time of its own. The record describes the moment it was retrieved, so the delay is 0 by construction: there is nothing that can "arrive late". Review totals are cumulative and Steam revises them (deleted reviews, reviews moved between positive and negative), which is why every day is its own snapshot row instead of an update.
-- **TODO(team), after a week of runs:** how often Steam revises a total downwards (one query, its output pasted):
+- **Not yet measured:** how often Steam revises a total downwards needs at least two snapshot days per app; at the tag there is only one (2026-10-03). The query to run once the schedule has collected a week:
 
 ```sql
 WITH d AS (SELECT app_key, snapshot_date, total_reviews,
@@ -119,19 +121,25 @@ FROM d WHERE previous IS NOT NULL;
 
 ### The schedule
 
-- **TODO(team):** machine: Yasin Gündoğan's Mac (macOS, cron), time zone Europe/Istanbul (UTC+3, no DST); installed on `<date>`; file: `ops/crontab.txt`.
+- Machine: Yasin Gündoğan's Mac (macOS, cron), time zone Europe/Istanbul (UTC+3, no DST); installed on 2026-11-30 at 13:40 local (`crontab -l` shows the two lines of `ops/crontab.txt`); first scheduled run due 2026-11-30T12:07Z, after the submission deadline.
 - Interval: every 6 h at 00:07 / 06:07 / 12:07 / 18:07 UTC; `monitor.py` 20 minutes after each.
 
 ### The run log
 
 `python src/monitor.py --summary` prints the summary (`RUN_LOG_SUMMARY` and `FAILURES_BY_STEP` in `src/monitor.py`):
 
+Output at the tag (2026-11-30). The submitted `pipeline_log.db` was started fresh on this machine on 2026-11-30 (the drill rows of 2026-11-28, quoted under Drills, were in an earlier copy of the run log):
+
 ```
-TODO(team): paste the output on the day you tag - first and last scheduled run, runs, days, full successes,
-failures by step and exit code. At least 7 consecutive days of `scheduled` runs.
+run log summary (RUN_LOG_SUMMARY in src/monitor.py):
+  trigger   first_run          last_run            runs  days  span_d  full_ok  failed
+  manual    2026-11-30T10:38Z  2026-11-30T10:42Z      2     1     0.0        0       1
+
+failed steps by cause (FAILURES_BY_STEP):
+  manual    src/ingest.py     exit 2    x1   2026-11-30T10:42Z .. 2026-11-30T10:42Z  e.g. rows_added=0 status=CONFIG_ERROR
 ```
 
-Failures and their causes: **TODO(team)** — one line per failure that was *not* a drill (e.g. "2026-11-23T06:07Z ingest exit 1: 3 × HTTP 502 after retries — healed by the 12:07 run").
+Failures and their causes: one, not a drill — `ac30a75f` (2026-11-30T10:42Z), `src/ingest.py` exit 2, `CONFIG_ERROR`: `.env` with `STEAM_API_KEY` was missing on this machine; the runner stopped and ran no later step. No scheduled runs yet: **the seven days of scheduled operation are not met at this tag.**
 
 ### Missed runs
 
@@ -141,9 +149,7 @@ What to do (once, during the seven days): turn the computer off (or disable the 
 2. Let the 15:07 (12:07 UTC) run happen. It fetches every panel app for the day.
 3. `python src/monitor.py --calendar 3` again → today has all apps; `monitor.py` shows `ALARM no gap > 7 h …: 1 gap(s): …T18:07Z -> …T12:07Z (18.0 h)`.
 
-```
-TODO(team): paste (a) monitor.py --calendar 3 before the recovery run, (b) the ALARM line, (c) monitor.py --calendar 3 after it.
-```
+**Not done at this tag:** the schedule was installed on the day of the deadline, so no scheduled run could be missed and recovered yet. The procedure above is what we will run during the first week of the schedule.
 
 ### Drills
 
@@ -229,8 +235,16 @@ Taken on 2026-11-28, before the schedule was installed: no run had completed all
 ### monitor.py on the day we tagged
 
 ```
-TODO(team): python src/monitor.py   (paste the output, on the day you tag)
+monitor.py at 2026-11-30T10:42Z
+ALARM last success <= 13 h ago                                           no run has ever completed all four steps; latest run 2026-11-30T10:42Z ended with src/ingest.py exit 2
+ALARM no gap > 7 h between scheduled runs (last 2 days)                  no scheduled run since 2026-11-28T10:42Z
+ALARM completeness: every panel app on every day (last 7 complete days)  7 of 7 day(s) incomplete (2026-11-23 .. 2026-11-29, 100 apps expected): 2026-11-23 0/100, 2026-11-24 0/100, 2026-11-25 0/100, 2026-11-26 0/100, 2026-11-27 0/100, 2026-11-28 0/100, 2026-11-29 0/100
+ALARM freshness: every app's newest snapshot <= 36 h before now          100 of 100 apps stale; newest snapshot of all 2026-10-03T11:42:08Z; e.g. 4604320 (2026-10-03T11:38:18Z), 1026810 (2026-10-03T11:38:20Z), 398710 (2026-10-03T11:38:23Z)
+
+4 checks: 0 PASS · 4 ALARM
 ```
+
+All four ALARMs are true: no run has fetched new data since the M1 run of 2026-10-03, and no scheduled run exists yet. `monitor.py` exits 1 — it does what it should.
 
 ## 5. What can still go wrong
 

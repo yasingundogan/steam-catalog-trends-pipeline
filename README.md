@@ -413,7 +413,7 @@ python src/monitor.py                       # is it healthy?
 
 ## Status
 
-M5 — pipeline running on a schedule since <!-- TODO(team): YYYY-MM-DD, first scheduled run in pipeline_run -->
+M5 — pipeline running on a schedule since 2026-11-30 (cron installed that day; first scheduled run 12:07 UTC, after the M5 tag).
 
 ## Team
 
