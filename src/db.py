@@ -169,6 +169,12 @@ COUNT_SQL = {
     "publisher_clean":       "SELECT COUNT(*) FROM publisher_clean",
     "genre_clean":           "SELECT COUNT(*) FROM genre_clean",
     "category_clean":        "SELECT COUNT(*) FROM category_clean",
+    # M6 - serving layer (sql/serving_schema.sql, built by src/build_serving.py)
+    "dim_date":              "SELECT COUNT(*) FROM dim_date",
+    "dim_game":              "SELECT COUNT(*) FROM dim_game",
+    "dim_genre":             "SELECT COUNT(*) FROM dim_genre",
+    "bridge_game_genre":     "SELECT COUNT(*) FROM bridge_game_genre",
+    "fact_game_snapshot":    "SELECT COUNT(*) FROM fact_game_snapshot",
 }
 
 DUMP_SQL = {
@@ -195,6 +201,11 @@ DUMP_SQL = {
     "publisher_clean":       "SELECT * FROM publisher_clean ORDER BY publisher_key",
     "genre_clean":           "SELECT * FROM genre_clean ORDER BY genre_key",
     "category_clean":        "SELECT * FROM category_clean ORDER BY category_key",
+    "dim_date":              "SELECT * FROM dim_date ORDER BY date_key",
+    "dim_game":              "SELECT * FROM dim_game ORDER BY game_key",
+    "dim_genre":             "SELECT * FROM dim_genre ORDER BY genre_key",
+    "bridge_game_genre":     "SELECT * FROM bridge_game_genre ORDER BY game_key, genre_key",
+    "fact_game_snapshot":    "SELECT * FROM fact_game_snapshot ORDER BY game_key, snapshot_date_key",
 }
 
 TABLES = tuple(COUNT_SQL)
@@ -221,7 +232,9 @@ CLEANS = {
     "genre_clean": "genre",
     "category_clean": "category",
 }
-assert set(TABLES) == set(M2_TABLES) | set(MAPPING_TABLES) | set(CLEAN_TABLES)
+# M6: serving tables (built by src/build_serving.py from the cleaned layer, dims first)
+SERVING_TABLES = ("dim_date", "dim_game", "dim_genre", "bridge_game_genre", "fact_game_snapshot")
+assert set(TABLES) == set(M2_TABLES) | set(MAPPING_TABLES) | set(CLEAN_TABLES) | set(SERVING_TABLES)
 
 
 def known_tables(con: sqlite3.Connection) -> tuple:
