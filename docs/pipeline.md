@@ -21,6 +21,8 @@ flowchart LR
     S[(Steam APIs<br/>app list · store page · reviews)] -->|src/ingest.py| R[/data/raw/<br/>landed JSON, never overwritten/]
     R -->|src/load.py<br/>full reload, guarded upsert| M2[(M2 tables<br/>data/steam_catalog.db)]
     M2 -->|src/clean.py<br/>full rebuild| C[(cleaned layer + views<br/>same database)]
+    C -->|src/build_serving.py<br/>M6, one transaction| SV[(serving layer<br/>star, same database)]
+    SV -->|src/validate_serving.py<br/>M6, read-only| VS{{serving checks}}
     C -->|src/validate.py<br/>read-only| V{{PASS / INFO / WARN / STOP}}
     RUN[src/run_pipeline.py] -. runs each step as a process,<br/>logs every step .-> L[(data/pipeline_log.db<br/>pipeline_run)]
     MON[src/monitor.py<br/>own schedule] -. reads, read-only .-> L
@@ -32,6 +34,8 @@ flowchart LR
 | `src/ingest.py` | Steam APIs, `.env`, the landed files (to know what is missing) | new files in `data/raw/{applist,appdetails,appreviews}/`, named `<UTC arrival time>_<ref>.json` | **nothing** — the endpoints only return the present (section 2, *The source's memory*). Raw data is the one thing to back up. |
 | `src/load.py` | every file in `data/raw/` retrieved up to the run time (+ the ingest window) | the 12 M2 tables (`app`, `app_detail`, `review_snapshot`, …) | `data/raw/` (`--skip-ingest`, `--fresh`) |
 | `src/clean.py` | the M2 tables, `data/mappings/*.csv`, `src/clean_config.py` | the 7 `*_clean` tables, the 4 mapping tables, the views | the M2 tables (it rebuilds everything every run) |
+| `src/build_serving.py` (M6) | the cleaned layer and its views | the 5 serving tables (`docs/design.md`) | the cleaned layer (full rebuild, one transaction) |
+| `src/validate_serving.py` (M6) | serving + cleaned layer (read-only) | PASS / INFO / WARN / STOP; exit 1 on STOP | — (writes nothing) |
 | `src/validate.py` | the cleaned layer (read-only) | PASS / INFO / WARN / STOP lines; exit 1 on STOP | — (writes nothing) |
 | `src/run_pipeline.py` | — | one `pipeline_run` row per step that ran | — (the log is evidence: back it up, do not rebuild it) |
 | `src/monitor.py` | `pipeline_run` + M2 tables (read-only) | PASS / ALARM lines; exit 1 on ALARM | — (writes nothing) |
@@ -51,7 +55,7 @@ flowchart LR
 | Cleaning | **full rebuild** of the cleaned layer every run | Every flag is computed on the whole history, so how the runs happened to be split cannot change a flag. Old flags *can* change as history grows: the IQR fences (`unusual_high`) are computed over all snapshots, so a new day can move a fence. |
 | The clock | `--run-time` (default: now, UTC, to the minute), passed by the runner to every step | `ingest.py`: which UTC day is due, whether the app list is due. `load.py`: which files belong to the run (retrieved ≤ run time + the ingest window of 2 h — the files that run's own ingest lands). `validate.py`: freshness and volume. `clean.py` accepts it but no rule reads a clock (every time-relative rule uses the row's own `retrieved_at`). `monitor.py` has its own `--now`. `datetime.now()` appears only in that default and in wall-clock log stamps (`started_at`, `finished_at`, and the raw file names, which record when a file *arrived*). |
 | Backfill | `python src/run_pipeline.py --skip-ingest` (after fixing a cleaning rule); `--skip-ingest --fresh --run-time T` to rebuild the database as the run at `T` left it | Everything after raw is rebuilt from raw, so there is no period to "replace": nothing can be duplicated. See section 3. |
-| One run at a time | `data/pipeline.lock` (`O_CREAT | O_EXCL`), removed in `finally`; SIGTERM is turned into an exception so the lock is removed on shutdown | A lock older than all timeouts together (3 h 25 min) cannot belong to a live run (its timeouts would have stopped it): it is a leftover of a power cut, and is removed with a message instead of blocking every run for ever. |
+| One run at a time | `data/pipeline.lock` (`O_CREAT | O_EXCL`), removed in `finally`; SIGTERM is turned into an exception so the lock is removed on shutdown | A lock older than all timeouts together (3 h 45 min since M6 added two 10-minute steps) cannot belong to a live run (its timeouts would have stopped it): it is a leftover of a power cut, and is removed with a message instead of blocking every run for ever. |
 
 ### How late our data arrives
 
@@ -256,5 +260,5 @@ All four ALARMs are true: no run has fetched new data since the M1 run of 2026-1
 - **The panel is whatever was landed first.** If someone lands a few apps by hand into `data/raw/`, they join the panel silently. Removed or delisted apps stay due and count as incomplete every day (`success=false` responses still count as landed, so only apps whose requests *fail* stay due).
 - **Load and disk grow with every day** (full reload; ~2 MB of store pages per 100 apps per day). Past about two years at 300 apps the full reload should become incremental.
 - **Clock and time zone:** cron uses the machine's time zone. If the machine's zone changes (travel, daylight saving on another machine), the runs move away from 00/06/12/18 UTC; the run log (UTC) shows it.
-- **A hot journal** after a power cut during load/clean: `monitor.py` (read-only) reports `could not be checked … journal` until the next pipeline run rolls it back. A stale lock is removed automatically after 3 h 25 min — until then runs exit 75 (visible in `logs/pipeline.log`, and as a last-success ALARM).
+- **A hot journal** after a power cut during load/clean: `monitor.py` (read-only) reports `could not be checked … journal` until the next pipeline run rolls it back. A stale lock is removed automatically after 3 h 45 min — until then runs exit 75 (visible in `logs/pipeline.log`, and as a last-success ALARM).
 - **Snapshot day vs arrival time:** a snapshot belongs to the UTC day its file *arrived*. A run started at 23:59 UTC would land on the next day; the schedule avoids that, a hand-started run near midnight does not.
