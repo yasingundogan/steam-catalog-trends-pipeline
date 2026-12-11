@@ -354,7 +354,7 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 
 ## Pipeline (M5)
 
-One command runs every step - ingest -> load -> clean -> validate - each as its own process:
+One command runs every step - ingest -> load -> clean -> validate (M6: build_serving and validate_serving after clean) - each as its own process:
 
 ```bash
 python src/run_pipeline.py                  # fetch, load, clean, validate
@@ -365,6 +365,29 @@ python src/monitor.py                       # is it healthy?
 - **Schedule:** every 6 hours (00:07, 06:07, 12:07, 18:07 UTC), `monitor.py` 20 minutes after each run, on Yasin Gündoğan's Mac (macOS, cron, Europe/Istanbul = UTC+3). The schedule is code: [`ops/crontab.txt`](ops/crontab.txt) (cron) or `ops/task_scheduler.xml` (Windows, created by [`ops/register_tasks.ps1`](ops/register_tasks.ps1)).
 - **Nothing lost:** each run fetches every panel app that has no snapshot for the UTC day yet, and the app list since the last complete one minus 48 h, so a missed or failed run is healed by the next. Loading is a full reload with guarded upserts (the newest `retrieved_at` wins whatever the load order); cleaning is a full rebuild. Backfill = `python src/run_pipeline.py --skip-ingest` (add `--fresh --run-time T` to rebuild the database as the run at `T` left it).
 - **When it fails:** the runner stops at the first failing step and exits with that step's code (124 = timed out, 75 = another run in progress); every step that ran is a row in `pipeline_run` in `data/pipeline_log.db`, and the last line says which step failed. `monitor.py` runs separately, reads the run log and the database read-only, and raises an ALARM (exit 1) for a missing success, a gap between runs, an incomplete day or stale data. Design, operations, evidence and what can still go wrong: [docs/pipeline.md](docs/pipeline.md).
+
+## Serving layer (M6)
+
+Tables designed for the questions, built by the pipeline from the cleaned layer and checked before anyone reads them. Every rule M4 repeated in each query (the flag filter, the latest UTC snapshot, "released on that day", the 10-review and 5-game coverage rules, cohorts, the calendar) is applied once, in the build. It is a star:
+
+- `fact_game_snapshot` - one row per sampled game per UTC snapshot day (review counts with their additive parts `trusted_positive` / `trusted_reviews`, `is_trusted_share`, `is_released`, `is_latest`).
+- `dim_game` - one row per sampled game, with its latest cleaned attributes (type 1) and its release cohort.
+- `dim_date` - one row per calendar date from the earliest release date to the latest release or snapshot date (weekday, US federal holidays, working days, the winter holiday window).
+- `dim_genre` - one row per Steam genre id.
+- `bridge_game_genre` - one row per sampled game per Steam genre listed on its latest store page.
+
+Diagram, the five questions it serves, the history decisions, plans, times, the 100x benchmark and the failure drills: [docs/design.md](docs/design.md).
+
+```bash
+python src/run_pipeline.py --skip-ingest      # rebuilds core and serving layer, then validates
+python src/measure.py                         # sizes, plans and times quoted in docs/design.md
+python src/make_bench.py --index-cost         # the 100x answer and the candidate index's cost (scratch DB)
+python src/history_evidence.py                # has any game attribute changed? (raw store pages)
+python src/validate_serving.py --prove-stops  # each serving STOP check made to fail once (temporary copies)
+```
+
+- `src/build_serving.py` runs inside `run_pipeline.py` after `clean.py`, as its own process logged in `pipeline_run`; it drops and recreates the five tables in one transaction (a failure keeps the previous version), reads no clock, and two runs on the same data give the same sha256. `src/validate_serving.py` runs right after it (STOP = exit 1).
+- Rules live in `src/serving_config.py`; the drills (`SERVING_DRILL=<name>`) are off by default.
 
 ## Repository structure
 
@@ -377,6 +400,7 @@ python src/monitor.py                       # is it healthy?
 ├── sql/
 │   ├── schema.sql          # M2: every table, STRICT, safe to run more than once
 │   ├── clean_schema.sql    # M3: cleaned tables, mapping tables and views (STRICT)
+│   ├── serving_schema.sql  # M6: the star (fact_game_snapshot, dim_game, dim_date, dim_genre, bridge_game_genre)
 │   └── queries/            # M2 + M4: analytical queries (grain and flag filter stated at the top)
 ├── ops/
 │   ├── crontab.txt         # M5: the schedule (cron), or task_scheduler.xml on Windows
@@ -385,7 +409,7 @@ python src/monitor.py                       # is it healthy?
 │   ├── run_monitor.bat     #     ... and the monitor
 │   └── drill_old_file.py   # M5: failure drill "an old file re-loaded"
 ├── src/
-│   ├── run_pipeline.py     # M5: one command: ingest -> load -> clean -> validate, run log, lock, timeouts
+│   ├── run_pipeline.py     # M5: one command: ingest -> load -> clean -> build_serving -> validate_serving -> validate
 │   ├── monitor.py          # M5: checks from outside: last success, gaps, completeness, freshness
 │   ├── ingest.py           # M1: lands raw API responses in data/raw/ (M5: heals itself after missed runs)
 │   ├── db.py               # M2: connect() (foreign keys ON, refuses to create a missing DB); M5: run-time clock, drills
@@ -394,6 +418,12 @@ python src/monitor.py                       # is it healthy?
 │   ├── clean_config.py     # M3: every cleaning / validation threshold, named and commented
 │   ├── clean.py            # M3: M2 tables -> cleaned layer (idempotent, atomic, parameterised)
 │   ├── validate.py         # M3: data-quality expectations, PASS / WARN / STOP
+│   ├── serving_config.py   # M6: every serving rule (filter, cohorts, calendar, drills) in one place
+│   ├── build_serving.py    # M6: cleaned layer -> serving layer, one transaction
+│   ├── validate_serving.py # M6: serving layer vs cleaned layer (reconciliation, once, dimensions, additivity, calendar)
+│   ├── measure.py          # M6: read-only; every number in docs/design.md
+│   ├── make_bench.py       # M6: synthetic 100x serving layer in a scratch database; index cost
+│   ├── history_evidence.py # M6: attribute changes across the landed store pages (type 1 / 2 evidence)
 │   └── explore.py          # M4: read-only connection, saved queries, figure saving, bootstrap
 ├── notebooks/
 │   ├── m3_profile.ipynb    # M3: profile of the M2 tables, committed with outputs
@@ -408,12 +438,13 @@ python src/monitor.py                       # is it healthy?
     ├── sources.md          # data source cards
     ├── cleaning_report.md  # M3: issues register, flags, decisions, validation (+ I-18 from M4)
     ├── pipeline.md         # M5: pipeline design, operations, evidence
+    ├── design.md           # M6: serving layer design, history, physical design, validation
     └── eda_report.md       # M4: exploratory analysis report
 ```
 
 ## Status
 
-M5 — pipeline running on a schedule since 2026-11-30 (cron installed that day; first scheduled run 12:07 UTC, after the M5 tag).
+M6 — serving layer built by the pipeline since 2026-12-11; design justified in [docs/design.md](docs/design.md). (M5: pipeline running on a schedule since 2026-11-30.)
 
 ## Team
 
