@@ -14,7 +14,7 @@ exits 1 if any check raises an ALARM (0 otherwise). A missing run log or
 database is an ALARM, not a crash.
 
 Checks
-1 last success   the last run in which all four steps succeeded is recent enough
+1 last success   the last full run (ingest ... validate, every step exit 0) is recent enough
 2 gaps           no gap between consecutive scheduled runs is longer than allowed
 3 completeness   every panel app has a review snapshot for every UTC day, checked
                  against a calendar of days (data the pipeline lost for good)
@@ -40,7 +40,10 @@ from db import DB_PATH, LOG_DB_PATH, connect, format_run_time, now_run_time, par
 # 1 Last success: 2 x the 6 h interval (one failed or missed run is tolerated, the
 #   second raises the alarm) + 1 h for a slow run.
 LAST_SUCCESS_MAX_HOURS = 13
-FULL_RUN_STEPS = 4            # ingest, load, clean, validate: a --skip-ingest run is not a full run
+# A full run has an ingest step and ends with validate.py, every step exit 0 (a --skip-ingest
+# run is not a full run). M6 added build_serving.py and validate_serving.py, so a full run
+# has 6 steps from M6 on and had 4 before: the rule names the first and last step instead
+# of counting steps, so older runs in the log still count.
 
 # 2 Gaps: the interval (6 h) + 1 h of slack for a run that started late (laptop just
 #   woke up). Anything longer means at least one scheduled run did not happen.
@@ -65,7 +68,8 @@ SELECT MAX(run_time) AS last_success,
 FROM (SELECT run_id, run_time FROM pipeline_run
       WHERE run_time <= :now
       GROUP BY run_id
-      HAVING COUNT(*) = :steps AND MAX(exit_code) = 0)
+      HAVING SUM(step = 'src/ingest.py') = 1 AND SUM(step = 'src/validate.py') = 1
+         AND MAX(exit_code) = 0)
 """
 LAST_RUN = """
 SELECT run_time, step, exit_code, detail FROM pipeline_run
@@ -131,14 +135,15 @@ FEED_LATEST = "SELECT MAX(retrieved_at) FROM review_snapshot"
 RUN_LOG_SUMMARY = """
 WITH runs AS (
     SELECT run_id, MIN(run_time) AS run_time, MIN(trigger) AS trigger,
-           MAX(exit_code) AS worst, COUNT(*) AS steps
+           MAX(exit_code) AS worst,
+           SUM(step = 'src/ingest.py') = 1 AND SUM(step = 'src/validate.py') = 1 AS full_run
     FROM pipeline_run GROUP BY run_id
 )
 SELECT trigger,
        MIN(run_time) AS first_run, MAX(run_time) AS last_run, COUNT(*) AS runs,
        COUNT(DISTINCT substr(run_time, 1, 10)) AS days_with_runs,
        ROUND(julianday(MAX(run_time)) - julianday(MIN(run_time)), 1) AS days_covered,
-       SUM(worst = 0 AND steps = 4) AS full_ok, SUM(worst <> 0) AS failed
+       SUM(worst = 0 AND full_run) AS full_ok, SUM(worst <> 0) AS failed
 FROM runs GROUP BY trigger ORDER BY trigger DESC
 """
 FAILURES_BY_STEP = """
@@ -179,12 +184,12 @@ def rt(t: datetime) -> str:
 # --------------------------------------------------------------------- checks
 def check_last_success(log, now: datetime) -> Check:
     c = Check(f"last success <= {LAST_SUCCESS_MAX_HOURS} h ago")
-    last, hours = log.execute(LAST_SUCCESS, {"now": rt(now), "steps": FULL_RUN_STEPS}).fetchone()
+    last, hours = log.execute(LAST_SUCCESS, {"now": rt(now)}).fetchone()
     latest = log.execute(LAST_RUN, {"now": rt(now)}).fetchone()
     tail = (f"; latest run {latest[0]} ended with {latest[1]} exit {latest[2]}" if latest and latest[2]
             else "")
     if last is None:
-        return c.result(True, "no run has ever completed all four steps" + tail)
+        return c.result(True, "no run has ever completed every step" + tail)
     return c.result(hours > LAST_SUCCESS_MAX_HOURS, f"last full success {last} = {hours} h before "
                     f"{format_run_time(now)}{tail}")
 

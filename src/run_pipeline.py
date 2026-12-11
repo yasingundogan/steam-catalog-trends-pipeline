@@ -1,8 +1,9 @@
-"""One command for the whole pipeline: ingest -> load -> clean -> validate (M5).
+"""One command for the whole pipeline: ingest -> load -> clean -> build_serving -> validate_serving
+-> validate (M5; M6 added the serving layer and its checks).
 
 Run from anywhere (it works in the repository root itself):
 
-    python src/run_pipeline.py                      # fetch, load, clean, validate
+    python src/run_pipeline.py                      # fetch, load, clean, serve, validate
     python src/run_pipeline.py --skip-ingest        # rebuild from the landed raw data, no network
     python src/run_pipeline.py --skip-ingest --fresh --run-time 2026-11-20T06:07Z
                                                     # backfill: rebuild the database from scratch,
@@ -47,11 +48,14 @@ from db import (DB_PATH, INGEST_TIMEOUT_SECONDS, LOCK_PATH, LOG_DB_PATH, REPO_RO
 # (step, timeout in seconds). Ingest: ~300 panel apps x 2 requests x ~2.5 s = ~25 min
 # on a full day; 2 h leaves room for backoff on 429s. The others take seconds today
 # (load ~2 s, clean ~5 s, validate ~1 s); 30 / 30 / 10 min is far above that and
-# still catches a step that hangs. Sum = 3 h 10 min < the 6 h schedule interval.
+# still catches a step that hangs. M6: build_serving ~0.2 s, validate_serving ~0.1 s
+# today; 10 min each. Sum = 3 h 30 min < the 6 h schedule interval.
 STEPS = (
     ("src/ingest.py", INGEST_TIMEOUT_SECONDS),
     ("src/load.py", 30 * 60),
     ("src/clean.py", 30 * 60),
+    ("src/build_serving.py", 10 * 60),       # M6: serving layer, after cleaning ...
+    ("src/validate_serving.py", 10 * 60),    # M6: ... checked before anyone reads it
     ("src/validate.py", 10 * 60),
 )
 EXIT_TIMEOUT = 124
@@ -177,7 +181,7 @@ def _terminate(signum, frame):                 # cron / Task Scheduler / shutdow
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> validate.")
+    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> build_serving -> validate_serving -> validate.")
     add_run_time_argument(parser)
     parser.add_argument("--skip-ingest", action="store_true",
                         help="run everything except ingestion, from the landed raw data (no network)")
