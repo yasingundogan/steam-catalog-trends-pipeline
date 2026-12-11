@@ -148,7 +148,7 @@ class SourceStats:
     saved: int = 0       # raw files written
     ok: int = 0          # saved and passed the sanity check
     retries: int = 0
-    unusable: list = field(default_factory=list)  # saved, but empty / unexpected content
+    unusable: list = field(default_factory=list)  # unexpected content: saved if JSON, not saved if not JSON
     failed: list = field(default_factory=list)    # nothing saved
 
 
@@ -351,7 +351,7 @@ def validate_reviews(payload, appid) -> str | None:
 
 
 def fetch_and_land(fetcher, url, params, directory, appid, stats, validate) -> str:
-    """Fetch one response, save it raw, then check it. Returns ok / unusable / failed."""
+    """Fetch one response; save it raw if it is JSON, then check it. Returns ok / unusable / failed."""
     stats.requested += 1
     try:
         resp = fetcher.get(url, params, stats, f"{stats.name} {appid}")
@@ -361,15 +361,16 @@ def fetch_and_land(fetcher, url, params, directory, appid, stats, validate) -> s
     if not resp.content.strip():
         stats.failed.append((appid, "empty response body (nothing saved)"))
         return "failed"
+    try:
+        payload = resp.json()
+    except ValueError:
+        # an HTML error page landed as .json would stop every later load; not saved, so the app stays due
+        stats.unusable.append((appid, "response is not valid JSON (nothing saved)"))
+        return "unusable"
 
     save_raw(directory, f"{utc_stamp()}_{appid}", "json", resp.content)
     stats.saved += 1
 
-    try:
-        payload = resp.json()
-    except ValueError:
-        stats.unusable.append((appid, "response is not valid JSON"))
-        return "unusable"
     problem = validate(payload, appid)
     if problem:
         stats.unusable.append((appid, problem))
@@ -409,7 +410,7 @@ def print_summary(stats_list, started, outcome, total_apps, sample_size, cfg):
     print(f"\n{'source':<12}{'requests':>9}{'saved':>7}{'ok':>7}{'unusable':>10}{'failed':>8}{'retries':>9}")
     for s in stats_list:
         print(f"{s.name:<12}{s.requested:>9}{s.saved:>7}{s.ok:>7}{len(s.unusable):>10}{len(s.failed):>8}{s.retries:>9}")
-    print("\n'saved' = raw files written. 'unusable' = saved, but empty/unexpected content "
+    print("\n'saved' = raw files written. 'unusable' = unexpected content (saved if JSON, not saved if not) "
           "(e.g. success=false for non-game ids).\n'failed' = nothing saved.")
     for s in stats_list:
         for label, items in (("FAILED", s.failed), ("UNUSABLE", s.unusable)):
