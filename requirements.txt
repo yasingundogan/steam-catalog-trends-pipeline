@@ -3,8 +3,13 @@ requests>=2.32,<3
 # Load variables from a local .env file
 python-dotenv>=1.0,<2
 
-# Notebooks only (notebooks/m3_profile.ipynb, notebooks/m4_eda.ipynb; numpy comes with pandas).
-# src/load.py, src/clean.py and src/validate.py use only the standard library.
+# M7 model (src/model_lib.py, src/train_model.py): part of the pipeline since M7.
+scikit-learn>=1.4
+numpy>=1.24
 pandas>=2.0
+joblib>=1.3
+
+# Notebooks only (notebooks/m3_profile.ipynb, notebooks/m4_eda.ipynb).
+# src/load.py, src/clean.py and src/validate.py use only the standard library.
 matplotlib>=3.7
 jupyter>=1.0
