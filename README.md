@@ -392,7 +392,7 @@ python src/validate_serving.py --prove-stops  # each serving STOP check made to 
 ## Model (M7)
 
 We predict **how many new reviews each panel game gets tomorrow** (the change in its total between two daily UTC
-snapshots) **for each of the 100 panel games, when today's snapshot has landed**, so the daily check before the M8
+snapshots) **for each released panel game, when today's snapshot has landed**, so the daily check before the M8
 figures can flag a game whose day is far from normal (a review bomb, a sale spike, or a broken feed for one app).
 Problem card, leakage audit, baselines, tuning, diagnosis, ceiling and results: [docs/model_report.md](docs/model_report.md).
 
