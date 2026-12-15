@@ -13,7 +13,7 @@ from __future__ import annotations
 # Target: the reviews the game gains between its snapshot on d-1 and its snapshot
 # on d (total_reviews(d) - total_reviews(d-1), as each day's run fetched it).
 # Prediction time: when the snapshot of d-1 has landed (the first run of d-1,
-# ~12:07 UTC); horizon: the next snapshot, one day ahead.
+# normally 00:07 UTC, later if the laptop was off); horizon: the next snapshot, one day ahead.
 MODEL_NAME = "next_day_reviews"
 TARGET = "target_new_reviews"
 UNIT = "one panel game x one UTC snapshot day d (target_day)"

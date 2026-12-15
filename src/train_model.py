@@ -275,7 +275,7 @@ def make_card(model, info: dict, build: dict, run_id, code_sha: str) -> dict:
                   "between its UTC snapshots of d-1 and d, as each day's run fetched them (cleaned counts; "
                   "games released by d-2 with usable counts on d, d-1 and d-2)",
         "unit": "one row = " + cfg.UNIT,
-        "prediction_time": "when the snapshot of d-1 has landed (first pipeline run of d-1, ~12:07 UTC); "
+        "prediction_time": "when the snapshot of d-1 has landed (first pipeline run of d-1, normally 00:07 UTC, later if that run was missed); "
                            "horizon: the next snapshot, one day ahead",
         "built_from_run_id": build["built_by_run_id"],
         "trained_in_run_id": run_id,
@@ -347,9 +347,9 @@ def make_card(model, info: dict, build: dict, run_id, code_sha: str) -> dict:
             **reading(info, best),
         },
         "known_limits": [
-            "Trained on the 100-game panel drawn at M1: games outside it (other genres, much larger audiences) "
+            "Trained on the released games of the panel sampled at M1: games outside it (other genres, much larger audiences) "
             "are new entities and their errors were never measured.",
-            f"The test window is {len(info['test_days'])} days of December; Steam's seasonal sales (Winter Sale "
+            f"The test window is {len(info['test_days'])} days ({info['test_days'][0]} .. {info['test_days'][-1]}); Steam's seasonal sales (Winter Sale "
             "from late December, Summer Sale) and launch weeks are not in the training days, and the model "
             "has no feature for a sale.",
             "Daily review counts are as fetched each day; a later revision by Steam (removed reviews, "
