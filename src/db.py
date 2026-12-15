@@ -175,6 +175,9 @@ COUNT_SQL = {
     "dim_genre":             "SELECT COUNT(*) FROM dim_genre",
     "bridge_game_genre":     "SELECT COUNT(*) FROM bridge_game_genre",
     "fact_game_snapshot":    "SELECT COUNT(*) FROM fact_game_snapshot",
+    # M7 - training table (sql/training_schema.sql, built by src/build_training.py)
+    "train_game_day":        "SELECT COUNT(*) FROM train_game_day",
+    "training_build":        "SELECT COUNT(*) FROM training_build",
 }
 
 DUMP_SQL = {
@@ -206,6 +209,8 @@ DUMP_SQL = {
     "dim_genre":             "SELECT * FROM dim_genre ORDER BY genre_key",
     "bridge_game_genre":     "SELECT * FROM bridge_game_genre ORDER BY game_key, genre_key",
     "fact_game_snapshot":    "SELECT * FROM fact_game_snapshot ORDER BY game_key, snapshot_date_key",
+    "train_game_day":        "SELECT * FROM train_game_day ORDER BY game_key, target_day",
+    "training_build":        "SELECT * FROM training_build",
 }
 
 TABLES = tuple(COUNT_SQL)
@@ -234,7 +239,10 @@ CLEANS = {
 }
 # M6: serving tables (built by src/build_serving.py from the cleaned layer, dims first)
 SERVING_TABLES = ("dim_date", "dim_game", "dim_genre", "bridge_game_genre", "fact_game_snapshot")
-assert set(TABLES) == set(M2_TABLES) | set(MAPPING_TABLES) | set(CLEAN_TABLES) | set(SERVING_TABLES)
+# M7: training table (built by src/build_training.py from the serving layer)
+TRAINING_TABLES = ("train_game_day", "training_build")
+assert set(TABLES) == (set(M2_TABLES) | set(MAPPING_TABLES) | set(CLEAN_TABLES) | set(SERVING_TABLES)
+                       | set(TRAINING_TABLES))
 
 
 def known_tables(con: sqlite3.Connection) -> tuple:
