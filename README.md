@@ -354,7 +354,7 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 
 ## Pipeline (M5)
 
-One command runs every step - ingest -> load -> clean -> validate (M6: build_serving and validate_serving after clean) - each as its own process:
+One command runs every step - ingest -> load -> clean -> validate (M6: build_serving and validate_serving after clean; M7: build_training and validate_training before validate, train_model last) - each as its own process:
 
 ```bash
 python src/run_pipeline.py                  # fetch, load, clean, validate
@@ -389,6 +389,28 @@ python src/validate_serving.py --prove-stops  # each serving STOP check made to 
 - `src/build_serving.py` runs inside `run_pipeline.py` after `clean.py`, as its own process logged in `pipeline_run`; it drops and recreates the five tables in one transaction (a failure keeps the previous version), reads no clock, and two runs on the same data give the same sha256. `src/validate_serving.py` runs right after it (STOP = exit 1).
 - Rules live in `src/serving_config.py`; the drills (`SERVING_DRILL=<name>`) are off by default.
 
+## Model (M7)
+
+We predict **how many new reviews each panel game gets tomorrow** (the change in its total between two daily UTC
+snapshots) **for each of the 100 panel games, when today's snapshot has landed**, so the daily check before the M8
+figures can flag a game whose day is far from normal (a review bomb, a sale spike, or a broken feed for one app).
+Problem card, leakage audit, baselines, tuning, diagnosis, ceiling and results: [docs/model_report.md](docs/model_report.md).
+
+<!-- card:readme -->
+*(written by `src/train_model.py` from the model card on the first run with enough days)*
+<!-- /card:readme -->
+
+```bash
+python src/run_pipeline.py --skip-ingest      # rebuilds serving layer, training table, model and card
+cat models/next_day_reviews.json              # every number in docs/model_report.md
+python src/validate_training.py --prove-stops # each training STOP drill made to fail once (temporary copies)
+```
+
+- `src/build_training.py` (serving layer -> `train_game_day`, one transaction, features from the calendar day before)
+  and `src/validate_training.py` (STOP checks) run after `validate_serving.py`; `src/train_model.py` runs last and
+  refits only when the training table or the model code changed (docs/pipeline.md, "M7").
+- Rules and grids: `src/model_config.py`; the model object: `src/model_lib.py` (load the `.joblib` with it on the path).
+
 ## Repository structure
 
 ```
@@ -401,6 +423,7 @@ python src/validate_serving.py --prove-stops  # each serving STOP check made to 
 │   ├── schema.sql          # M2: every table, STRICT, safe to run more than once
 │   ├── clean_schema.sql    # M3: cleaned tables, mapping tables and views (STRICT)
 │   ├── serving_schema.sql  # M6: the star (fact_game_snapshot, dim_game, dim_date, dim_genre, bridge_game_genre)
+│   ├── training_schema.sql # M7: train_game_day (one row per game per target day) + training_build
 │   └── queries/            # M2 + M4: analytical queries (grain and flag filter stated at the top)
 ├── ops/
 │   ├── crontab.txt         # M5: the schedule (cron), or task_scheduler.xml on Windows
@@ -424,11 +447,19 @@ python src/validate_serving.py --prove-stops  # each serving STOP check made to 
 │   ├── measure.py          # M6: read-only; every number in docs/design.md
 │   ├── make_bench.py       # M6: synthetic 100x serving layer in a scratch database; index cost
 │   ├── history_evidence.py # M6: attribute changes across the landed store pages (type 1 / 2 evidence)
+│   ├── model_config.py     # M7: the problem, split, grids, guard, bootstrap and drills in one place
+│   ├── build_training.py   # M7: serving layer -> training table, one transaction
+│   ├── validate_training.py# M7: STOP checks on the training table (+ --prove-stops)
+│   ├── model_lib.py        # M7: LevelAnomalyModel (level + Pipeline), baselines, rolling origins, bootstrap
+│   ├── train_model.py      # M7: baselines, tuning on training days, one test, model + card + report blocks
 │   └── explore.py          # M4: read-only connection, saved queries, figure saving, bootstrap
 ├── notebooks/
 │   ├── m3_profile.ipynb    # M3: profile of the M2 tables, committed with outputs
 │   └── m4_eda.ipynb        # M4: exploratory analysis, committed with outputs
 ├── figures/                # M4: written by notebooks/m4_eda.ipynb
+├── models/
+│   ├── next_day_reviews.joblib  # M7: the fitted model (written by src/train_model.py)
+│   └── next_day_reviews.json    # M7: the model card (every number in docs/model_report.md)
 ├── data/
 │   ├── raw/                # landed responses, exactly as received
 │   ├── mappings/           # M3: one CSV per decision table (decided_by, decided_at, note)
@@ -439,11 +470,13 @@ python src/validate_serving.py --prove-stops  # each serving STOP check made to 
     ├── cleaning_report.md  # M3: issues register, flags, decisions, validation (+ I-18 from M4)
     ├── pipeline.md         # M5: pipeline design, operations, evidence
     ├── design.md           # M6: serving layer design, history, physical design, validation
+    ├── model_report.md     # M7: problem card, leakage audit, evaluation, diagnosis, ceiling, results
     └── eda_report.md       # M4: exploratory analysis report
 ```
 
 ## Status
 
+M7 — model trained by the pipeline since ✎<date of the first run with the M7 steps>; evaluation in [docs/model_report.md](docs/model_report.md).
 M6 — serving layer built by the pipeline since 2026-12-11; design justified in [docs/design.md](docs/design.md). (M5: pipeline running on a schedule since 2026-11-30.)
 
 ## Team
