@@ -23,6 +23,9 @@ flowchart LR
     M2 -->|src/clean.py<br/>full rebuild| C[(cleaned layer + views<br/>same database)]
     C -->|src/build_serving.py<br/>M6, one transaction| SV[(serving layer<br/>star, same database)]
     SV -->|src/validate_serving.py<br/>M6, read-only| VS{{serving checks}}
+    SV -->|src/build_training.py<br/>M7, one transaction| TT[(train_game_day<br/>same database)]
+    TT -->|src/validate_training.py<br/>M7, read-only| VT{{training checks}}
+    TT -->|src/train_model.py<br/>M7, last step| MD[/models/next_day_reviews.joblib + .json<br/>docs/model_report.md blocks/]
     C -->|src/validate.py<br/>read-only| V{{PASS / INFO / WARN / STOP}}
     RUN[src/run_pipeline.py] -. runs each step as a process,<br/>logs every step .-> L[(data/pipeline_log.db<br/>pipeline_run)]
     MON[src/monitor.py<br/>own schedule] -. reads, read-only .-> L
@@ -36,7 +39,10 @@ flowchart LR
 | `src/clean.py` | the M2 tables, `data/mappings/*.csv`, `src/clean_config.py` | the 7 `*_clean` tables, the 4 mapping tables, the views | the M2 tables (it rebuilds everything every run) |
 | `src/build_serving.py` (M6) | the cleaned layer and its views | the 5 serving tables (`docs/design.md`) | the cleaned layer (full rebuild, one transaction) |
 | `src/validate_serving.py` (M6) | serving + cleaned layer (read-only) | PASS / INFO / WARN / STOP; exit 1 on STOP | — (writes nothing) |
+| `src/build_training.py` (M7) | the serving layer (`fact_game_snapshot`, `dim_game`, `dim_date`) | `train_game_day` (one row per game per target day) + `training_build` (the run id) | the serving layer (full rebuild, one transaction) |
+| `src/validate_training.py` (M7) | training table + serving layer (read-only) | PASS / INFO / WARN / STOP; exit 1 on STOP | — (writes nothing) |
 | `src/validate.py` | the cleaned layer (read-only) | PASS / INFO / WARN / STOP lines; exit 1 on STOP | — (writes nothing) |
+| `src/train_model.py` (M7, last) | `train_game_day` (read-only) | `models/next_day_reviews.joblib`, `models/next_day_reviews.json` (the card), the generated blocks of `docs/model_report.md` | the training table (deterministic; skipped when nothing changed) |
 | `src/run_pipeline.py` | — | one `pipeline_run` row per step that ran | — (the log is evidence: back it up, do not rebuild it) |
 | `src/monitor.py` | `pipeline_run` + M2 tables (read-only) | PASS / ALARM lines; exit 1 on ALARM | — (writes nothing) |
 
@@ -55,7 +61,7 @@ flowchart LR
 | Cleaning | **full rebuild** of the cleaned layer every run | Every flag is computed on the whole history, so how the runs happened to be split cannot change a flag. Old flags *can* change as history grows: the IQR fences (`unusual_high`) are computed over all snapshots, so a new day can move a fence. |
 | The clock | `--run-time` (default: now, UTC, to the minute), passed by the runner to every step | `ingest.py`: which UTC day is due, whether the app list is due. `load.py`: which files belong to the run (retrieved ≤ run time + the ingest window of 2 h — the files that run's own ingest lands). `validate.py`: freshness and volume. `clean.py` accepts it but no rule reads a clock (every time-relative rule uses the row's own `retrieved_at`). `monitor.py` has its own `--now`. `datetime.now()` appears only in that default and in wall-clock log stamps (`started_at`, `finished_at`, and the raw file names, which record when a file *arrived*). |
 | Backfill | `python src/run_pipeline.py --skip-ingest` (after fixing a cleaning rule); `--skip-ingest --fresh --run-time T` to rebuild the database as the run at `T` left it | Everything after raw is rebuilt from raw, so there is no period to "replace": nothing can be duplicated. See section 3. |
-| One run at a time | `data/pipeline.lock` (`O_CREAT | O_EXCL`), removed in `finally`; SIGTERM is turned into an exception so the lock is removed on shutdown | A lock older than all timeouts together (3 h 45 min since M6 added two 10-minute steps) cannot belong to a live run (its timeouts would have stopped it): it is a leftover of a power cut, and is removed with a message instead of blocking every run for ever. |
+| One run at a time | `data/pipeline.lock` (`O_CREAT | O_EXCL`), removed in `finally`; SIGTERM is turned into an exception so the lock is removed on shutdown | A lock older than all timeouts together (4 h 35 min since M7: build_training and validate_training 10 min each, train_model 30 min) cannot belong to a live run (its timeouts would have stopped it): it is a leftover of a power cut, and is removed with a message instead of blocking every run for ever. |
 
 ### How late our data arrives
 
@@ -260,5 +266,23 @@ All four ALARMs are true: no run has fetched new data since the M1 run of 2026-1
 - **The panel is whatever was landed first.** If someone lands a few apps by hand into `data/raw/`, they join the panel silently. Removed or delisted apps stay due and count as incomplete every day (`success=false` responses still count as landed, so only apps whose requests *fail* stay due).
 - **Load and disk grow with every day** (full reload; ~2 MB of store pages per 100 apps per day). Past about two years at 300 apps the full reload should become incremental.
 - **Clock and time zone:** cron uses the machine's time zone. If the machine's zone changes (travel, daylight saving on another machine), the runs move away from 00/06/12/18 UTC; the run log (UTC) shows it.
-- **A hot journal** after a power cut during load/clean: `monitor.py` (read-only) reports `could not be checked … journal` until the next pipeline run rolls it back. A stale lock is removed automatically after 3 h 45 min — until then runs exit 75 (visible in `logs/pipeline.log`, and as a last-success ALARM).
+- **A hot journal** after a power cut during load/clean: `monitor.py` (read-only) reports `could not be checked … journal` until the next pipeline run rolls it back. A stale lock is removed automatically after 4 h 35 min — until then runs exit 75 (visible in `logs/pipeline.log`, and as a last-success ALARM).
 - **Snapshot day vs arrival time:** a snapshot belongs to the UTC day its file *arrived*. A run started at 23:59 UTC would land on the next day; the schedule avoids that, a hand-started run near midnight does not.
+
+## M7: when the model is retrained
+
+`src/train_model.py` is the **last step of every pipeline run** (after `validate.py`, so it only ever sees a table that
+passed every check), but it **refits only when something changed**: the card stores the sha256 of the training table
+and of the model code (`model_config.py`, `model_lib.py`, `train_model.py`); when both equal the current ones it prints
+`STATUS: COMPLETE (unchanged)` and keeps the model and card. Why:
+
+- The schedule runs every 6 h, but `train_game_day` changes once a day (one new snapshot day per panel game). Refitting
+  four times on the same table would only rewrite the run id in the card.
+- Refitting on every new day is what we want: the newest days are the test week, and the model and baselines follow
+  the panel's newest level. A model that is never retrained would keep forecasting December's levels.
+- The fit is deterministic and takes seconds (grid × rolling origins × nested origins), so there is no reason for a
+  separate schedule. `--force` refits anyway (e.g. after a scikit-learn upgrade).
+- `run_pipeline.py --db <other file>` (drills, tests) writes the model next to that file and never touches the
+  committed model, card or report.
+- `build_training.py` and `train_model.py` get the runner's `--run-id`; the card's `built_from_run_id` is the run whose
+  `build_training.py` step built the table it was trained on.
