@@ -1,5 +1,6 @@
 """One command for the whole pipeline: ingest -> load -> clean -> build_serving -> validate_serving
--> validate (M5; M6 added the serving layer and its checks).
+-> build_training -> validate_training -> validate -> train_model (M5; M6 added the serving
+layer and its checks, M7 the training table, its checks and the model).
 
 Run from anywhere (it works in the repository root itself):
 
@@ -49,15 +50,21 @@ from db import (DB_PATH, INGEST_TIMEOUT_SECONDS, LOCK_PATH, LOG_DB_PATH, REPO_RO
 # on a full day; 2 h leaves room for backoff on 429s. The others take seconds today
 # (load ~2 s, clean ~5 s, validate ~1 s); 30 / 30 / 10 min is far above that and
 # still catches a step that hangs. M6: build_serving ~0.2 s, validate_serving ~0.1 s
-# today; 10 min each. Sum = 3 h 30 min < the 6 h schedule interval.
+# today; 10 min each. M7: build_training / validate_training ~1 s, 10 min each;
+# train_model ~1 min (grid x origins x nested), 30 min. Sum = 4 h 20 min < the 6 h interval.
 STEPS = (
     ("src/ingest.py", INGEST_TIMEOUT_SECONDS),
     ("src/load.py", 30 * 60),
     ("src/clean.py", 30 * 60),
     ("src/build_serving.py", 10 * 60),       # M6: serving layer, after cleaning ...
     ("src/validate_serving.py", 10 * 60),    # M6: ... checked before anyone reads it
+    ("src/build_training.py", 10 * 60),      # M7: training table from the serving layer ...
+    ("src/validate_training.py", 10 * 60),   # M7: ... STOP checks before training
     ("src/validate.py", 10 * 60),
+    ("src/train_model.py", 30 * 60),         # M7: model + card; skips the fit if nothing changed
 )
+# M7: these steps get --run-id, so the training table and the model card name the run.
+RUN_ID_STEPS = ("src/build_training.py", "src/train_model.py")
 EXIT_TIMEOUT = 124
 EXIT_LOCKED = 75
 
@@ -120,10 +127,16 @@ def acquire_lock(path: Path, run_id: str, run_time: str) -> None:
 
 
 # ------------------------------------------------------------------- steps
-def step_command(step: str, args, run_time: str) -> list:
+def step_command(step: str, args, run_time: str, run_id: str) -> list:
     cmd = [sys.executable, str(REPO_ROOT / step), "--run-time", run_time]
     if args.db is not None and step != "src/ingest.py":
         cmd += ["--db", str(args.db)]
+    if step in RUN_ID_STEPS:
+        cmd += ["--run-id", run_id]
+    if step == "src/train_model.py" and args.db is not None:
+        # another database (a drill copy, a test): never overwrite the committed model,
+        # card or report - write next to that database instead.
+        cmd += ["--models-dir", str(Path(args.db).resolve().parent / "models"), "--no-report"]
     return cmd
 
 
@@ -181,7 +194,7 @@ def _terminate(signum, frame):                 # cron / Task Scheduler / shutdow
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> build_serving -> validate_serving -> validate.")
+    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> build_serving -> validate_serving -> build_training -> validate_training -> validate -> train_model.")
     add_run_time_argument(parser)
     parser.add_argument("--skip-ingest", action="store_true",
                         help="run everything except ingestion, from the landed raw data (no network)")
@@ -220,7 +233,7 @@ def main() -> int:
             started = utc_iso_now()
             print(f"\n[runner] {started} start {step} (timeout {timeout:.0f} s)", flush=True)
             try:
-                code, output = run_step(step_command(step, args, run_time), timeout)
+                code, output = run_step(step_command(step, args, run_time, run_id), timeout)
                 rows, detail = summary_of(output, code)
             except (SystemExit, KeyboardInterrupt) as exc:      # the runner itself was stopped
                 code = exc.code if isinstance(exc, SystemExit) else 130

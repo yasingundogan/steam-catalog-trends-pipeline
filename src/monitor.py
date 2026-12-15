@@ -43,7 +43,9 @@ LAST_SUCCESS_MAX_HOURS = 13
 # A full run has an ingest step and ends with validate.py, every step exit 0 (a --skip-ingest
 # run is not a full run). M6 added build_serving.py and validate_serving.py, so a full run
 # has 6 steps from M6 on and had 4 before: the rule names the first and last step instead
-# of counting steps, so older runs in the log still count.
+# of counting steps, so older runs in the log still count. M7 adds build_training.py and
+# validate_training.py before validate.py and train_model.py after it; MAX(exit_code) = 0 still
+# requires every step that ran, train_model.py included, to succeed.
 
 # 2 Gaps: the interval (6 h) + 1 h of slack for a run that started late (laptop just
 #   woke up). Anything longer means at least one scheduled run did not happen.
