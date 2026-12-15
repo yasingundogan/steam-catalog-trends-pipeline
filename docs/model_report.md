@@ -19,15 +19,15 @@ written by `src/train_model.py` in the pipeline run the card names (`built_from_
 
 | Row | Answer |
 |---|---|
-| Unit | One **panel game × one UTC snapshot day *d*** (the target day). The panel is the 100 games sampled at M1 and fetched every day since 2026-11-30 (`docs/pipeline.md`). |
+| Unit | One **panel game × one UTC snapshot day *d*** (the target day). The panel is the games sampled at M1 and fetched every day since 2026-11-30 (`docs/pipeline.md`). |
 | Target | `target_new_reviews` = `total_reviews(d) − total_reviews(d−1)`: the reviews the game gains between its snapshots of *d−1* and *d*, as each day's run fetched them. Rules: the cleaned counts of the serving layer (`fact_game_snapshot.total_reviews` not NULL, i.e. trusted by cleaning, `ok` or `unusual_high`); the game is released by *d−2* (`is_released`) and has usable counts on *d*, *d−1* and *d−2*. It can be negative (Steam removes reviews). |
-| Prediction time and horizon | When the snapshot of *d−1* has landed: the first scheduled run of *d−1* (12:07 UTC, 15:07 in Istanbul). Horizon: the next snapshot, **one day ahead**. |
+| Prediction time and horizon | When the snapshot of *d−1* has landed: the first scheduled run of *d−1* (normally 00:07 UTC, 03:07 in Istanbul; a later run if the laptop was off). Horizon: the next snapshot, **one day ahead**. |
 | Known at that time | Every snapshot of the game up to *d−1* (its total reviews, so its daily increments), its age, its store page, and the calendar of *d* (weekday, US holiday, the winter window). **Not known:** *d*'s snapshot, whether a sale or a launch event starts on *d* (no source in the pipeline), anything Steam revises later. |
 | Decision it serves | The team's check before the M8 figures: each day, a game whose new reviews are far from the forecast is looked at — a review bomb, a sale spike, or an ingestion problem for that one app (counts frozen or reset). The forecast sets what "far" means. |
 | Cost of errors | Not symmetric. Forecasting too high on a quiet day, or too low on a busy one, makes a *missed* anomaly or a *false* look. A missed problem (a frozen feed, a bombed game) puts wrong numbers in the M8 report; a false alarm costs a minute of a person's time. So a missed anomaly is worse. We keep the forecast's error symmetric (MAE, below) and put the asymmetry in the alert threshold, which is set in reviews from the forecast's MAE. |
 | Baselines to beat | Named before any model: (1) **game level** — the game's median daily new reviews on the training rows; (2) **persistence** — the same as yesterday; (3) **last-week mean** — the mean daily increase over the last ≤ 7 days. |
 
-**Events.** The target is not rare, but most rows are zero (small games get no review on most days), and the rows are
+**Events.** The target is not rare, but the rows are
 not independent: one day's news moves every game. The independent occasions are the **target days** (generated
 below), which is why the interval in section 9 resamples days.
 
@@ -67,15 +67,12 @@ in Python from `fact_game_snapshot`, independently of the build's SQL:
 ✎ paste the output of: python src/validate_training.py --prove-stops
 ```
 
-(On a test copy both drills stopped the pipeline: `lag_over_rows` with `STOP every feature from the time it claims
-… whose feature_day / lag_day / window is not the calendar day it should be` and the runner's
-`PIPELINE FAILED at src/validate_training.py (exit 1)`, exit code 1.)
 
 ## 3. Leakage audit
 
 | Feature | Comes from (table, column) | Becomes known at | Known by the prediction time? | Fitted on |
 |---|---|---|---|---|
-| `lag1_anom` = lag-1 increase − game level | `fact_game_snapshot.total_reviews` on *d−1* and *d−2* (`lag1_new_reviews`); level below | the snapshot of *d−1* (12:07 UTC *d−1*) | **Yes** | level: training rows |
+| `lag1_anom` = lag-1 increase − game level | `fact_game_snapshot.total_reviews` on *d−1* and *d−2* (`lag1_new_reviews`); level below | the snapshot of *d−1* (first run of *d−1*, normally 00:07 UTC) | **Yes** | level: training rows |
 | `mean7_anom` = last-week mean − game level | `total_reviews` on *d−1* and `window_start_day` (≤ *d−2*) (`mean7_new_reviews`) | the snapshot of *d−1* | **Yes** | level: training rows |
 | `log_level` = log(1 + game level) | the game's **median** target on the training rows | after the last training day | **Yes**: every training day is before every test day; inside a development origin it is refitted on that origin's fit days only | training rows |
 | `log_total_reviews` | `total_reviews` on *d−1* | the snapshot of *d−1* | **Yes** | not fitted |
@@ -101,7 +98,7 @@ Every **statistic** used to build a feature, the target or the forecast:
 and the feature uses the value stored for *d−1*. Steam revises counts later (removed reviews, off-topic filtering);
 the revision shows up in a later day's increment, never backwards — so the table holds what had arrived, not what is
 true now. One **Almost**: if two files exist for the same app and UTC day (a manual re-run), `load.py` keeps the
-later retrieval, which may be later than 12:07 UTC; the scheduled runs fetch an app only once per day.
+later retrieval, which may be later than the first run of the day; the scheduled runs fetch an app only once per day.
 
 **Features removed, and why.**
 
@@ -119,16 +116,16 @@ later retrieval, which may be later than 12:07 UTC; the scheduled runs fetch an 
 - **Baselines** (fitted on training rows only, scored with the same metric in the same tables): game level, persistence,
   last-week mean (section 1). Only the game level is fitted; the other two read the row's own history.
 - **Split: by time.** The card is a forecast of tomorrow from the past, so the last **7 target days** are the final test
-  set (a full week: every weekday once) and every earlier day is training. Never shuffled. The panel is the same 100
-  games on both sides, which matches use (the pipeline forecasts the same panel).
+  set (a full week: every weekday once) and every earlier day is training. Never shuffled. The same panel games are on
+  both sides (counts in the card: `training_entities`, `test_entities`), which matches use (the pipeline forecasts the same panel).
 - **Development scheme: rolling origins** on the training days only: each of the last 4 training days is predicted by
   a model fitted on all days before it (expanding window, ≥ 3 fit days). Used for every choice: loss, penalty,
   feature set, and which baseline is the best.
 - **Final test set**: looked at once, after every choice was fixed; its dates are in the card (`test_window`) and in
   the block below.
 - **Metric: MAE** in reviews per game-day, chosen before the model. The decision compares a game's new reviews with
-  the forecast *in reviews*; MAE is that error, in that unit, and it is not dominated by the three games with hundreds
-  of reviews a day the way RMSE would be. Because the metric is MAE, the level is a **median**, not a mean.
+  the forecast *in reviews*; MAE is that error, in that unit, and it is less dominated by the few games with the
+  largest daily counts than RMSE would be. Because the metric is MAE, the level is a **median**, not a mean.
 
 ## 5. Models and tuning
 
@@ -178,8 +175,8 @@ has or would need (penalty → variance; Huber → a few rows; more data → too
 
 The target has a time order and a per-game level, so we estimate φ: how much of today's deviation from the game's
 level carries over from yesterday's, on the training rows (levels from the training rows). Under the lecture's
-assumptions the best possible error relative to the level baseline is √(1 − φ²). The three games with hundreds of
-reviews a day can dominate φ, so it is reported with and without the game with the highest level. `r` of each
+assumptions the best possible error relative to the level baseline is √(1 − φ²). The games with the largest daily counts can
+dominate φ, so it is reported with and without the game with the highest level. `r` of each
 history feature with the anomaly is the second estimate (a linear model on the strongest one alone cannot beat
 √(1 − r²) of the baseline's error).
 
@@ -231,7 +228,7 @@ package versions. `built_from_run_id` is the run whose `build_training.py` step 
 | **More days** | 7 test days make a wide interval; φ and the penalty are estimated from a few weeks | keep the schedule running; the step retrains on every new day, and at M8 the test week is a later one |
 | **Sales and events as data** | the largest daily jumps on Steam come with sales (Winter Sale from late December) and launches; the model has no feature for them | a dated `data/mappings/steam_events.csv` into `dim_date.domain_period` (design.md §8), then an `in_sale` flag for *d* |
 | **A daily price history** | a discount on *d* is the most plausible cause of a spike; today only the latest page's discount exists | a type 2 / daily price fact from the stored store pages (design.md §3, the M7 trigger) |
-| **A bigger panel** | 100 games, most with no review on most days; three games carry most of the signal | raise `MAX_APPS` for new panel members (the current panel stays) |
+| **A bigger panel** | a small panel: few games, and few days per game | raise `MAX_APPS` for new panel members (the current panel stays) |
 | **A different question** | if a game-day's count is mostly zero, "will it get any review tomorrow?" (classification, recall at a fixed alert rate) may serve the check better than a count | try it on the same table, same split |
 
 ✎ *One sentence: which of these we would do first, given the results above.*
